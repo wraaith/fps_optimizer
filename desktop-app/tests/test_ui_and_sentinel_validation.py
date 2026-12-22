@@ -7,7 +7,6 @@ import customtkinter as ctk
 from optimize.ai_boost_service import AIBoostService
 from ui.theme_manager import PERFORMANCE_THEME, CYBER_THEME
 from ui.main_window import MainWindow
-from ui.sentinel_view import SentinelView
 from sentinel.service import SentinelService
 from sentinel.models import SentinelMode
 
@@ -154,35 +153,6 @@ class TestUIThemeAndVisuals:
         assert len(missing_perf) == 0, f"Missing in Performance: {missing_perf}"
         assert len(missing_cyber) == 0, f"Missing in Cyber: {missing_cyber}"
 
-    def test_unchanged_and_changed_textbox_content(self):
-        root = ctk.CTk()
-        # Mock the SentinelService
-        with patch('sentinel.service.SentinelService.get_instance') as mock_get:
-            mock_inst = MagicMock()
-            mock_inst.get_event_timeline.return_value = [{"event": "test", "details": "detail", "timestamp": 0}]
-            mock_inst.get_metrics_health.return_value = {}
-            mock_inst.get_advanced_debug_info.return_value = {}
-            mock_get.return_value = mock_inst
-            
-            view = SentinelView(root)
-            view.timeline_textbox.delete = MagicMock()
-            
-            # Initial call
-            view._prev_timeline_content = None
-            view.refresh()
-            assert view.timeline_textbox.delete.call_count == 1
-            
-            # Unchanged
-            view.refresh()
-            assert view.timeline_textbox.delete.call_count == 1
-            
-            # Changed
-            mock_inst.get_event_timeline.return_value = [{"event": "test", "details": "detail", "timestamp": 1}]
-            view.refresh()
-            assert view.timeline_textbox.delete.call_count == 2
-            
-            root.destroy()
-            
     def test_exception_safe_window_restoration(self):
         app = MainWindow()
         app.withdraw()

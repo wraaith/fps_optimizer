@@ -28,7 +28,6 @@ from optimize.optimizer_service import (
     lower_background_priority,
     enable_high_resolution_timer,
     disable_high_resolution_timer,
-    get_foreground_game_process,
     boost_game_priority,
     activate_high_performance_power,
     restore_power_scheme,
@@ -105,28 +104,23 @@ class GameFpsTracker:
             pass
 
         metrics = self._collector.snapshot
-        fps = metrics.get("fps")
-        
-        if fps and 5.0 <= fps <= 1000.0:
-            low_1pct = round(fps * 0.85, 1)
+        raw_fps = metrics.get("raw_fps")
+        fps = float(raw_fps) if isinstance(raw_fps, (int, float)) and not isinstance(raw_fps, bool) else None
+
+        if fps is not None and 5.0 <= fps <= 1000.0:
+            telemetry = metrics.get("telemetry") if isinstance(metrics.get("telemetry"), dict) else {}
+            p99_ms = telemetry.get("frame_time_p99_ms")
+            low_1pct = round(1000.0 / float(p99_ms), 1) if isinstance(p99_ms, (int, float)) and p99_ms > 0 else None
             with self._lock:
                 self._current_fps = fps
                 self._current_1pct_low = low_1pct
-                
+
             try:
-                from services.benchmark_logger import get_history_service, write_live_fps
-                hs = get_history_service()
-                hs.record_fps_sample(fps)
-                write_live_fps({
-                    "fps": fps,
-                    "low_1pct": low_1pct,
-                    "game": self.game_name,
-                    "pid": self.pid,
-                    "timestamp": time.time(),
-                })
+                from services.benchmark_logger import get_history_service
+                get_history_service().record_fps_sample(fps)
             except Exception:
                 pass
-                
+
             if self.callback:
                 self.callback(fps, low_1pct)
 
@@ -147,6 +141,9 @@ class AIBoostService:
         self._callback: Optional[Callable[[Dict[str, Any]], None]] = None
 
         self._state = "IDLE"
+        self._status_msg = ""
+        self._last_observation = ""
+        self._prev_disk = None
         self._last_action = None
         self._last_action_time = 0
         self._actions_taken = 0
@@ -156,7 +153,31 @@ class AIBoostService:
         self._fps_tracker: Optional[GameFpsTracker] = None
         self._last_game_fps: Optional[float] = None
         self._last_game_1pct: Optional[float] = None
-        self._manual_game_exe: Optional[str] = None
+        self._manual_game_exe: Optional[str] = self._load_selected_game()
+
+    _SELECTED_GAME_FILE = os.path.join(_APP_DIR, "data", "selected_game.json")
+
+    def _load_selected_game(self) -> Optional[str]:
+        try:
+            import json
+            if os.path.isfile(self._SELECTED_GAME_FILE):
+                with open(self._SELECTED_GAME_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                path = data.get("exe_path")
+                if isinstance(path, str) and path.strip():
+                    return path.strip()
+        except Exception:
+            pass
+        return None
+
+    def _save_selected_game(self, exe_path: Optional[str]) -> None:
+        try:
+            import json
+            os.makedirs(os.path.dirname(self._SELECTED_GAME_FILE), exist_ok=True)
+            with open(self._SELECTED_GAME_FILE, "w", encoding="utf-8") as f:
+                json.dump({"exe_path": exe_path}, f, indent=2)
+        except Exception:
+            pass
 
     # ── Public API ───────────────────────────────────────────────
 
@@ -187,6 +208,8 @@ class AIBoostService:
     def get_status(self) -> Dict[str, Any]:
         return {
             "state": self._state,
+            "status_msg": self._status_msg,
+            "last_observation": self._last_observation,
             "is_running": self.is_running,
             "last_action": self._last_action,
             "actions_taken": self._actions_taken,
@@ -198,23 +221,59 @@ class AIBoostService:
         }
 
     def set_manual_game(self, exe_path: str):
-        self._manual_game_exe = exe_path
+        self._manual_game_exe = exe_path.strip() if exe_path else None
+        self._save_selected_game(self._manual_game_exe)
 
     def clear_manual_game(self):
         self._manual_game_exe = None
+        self._save_selected_game(None)
+
+    def list_running_game_candidates(self) -> list:
+        """List currently running non-system, non-blacklisted apps sorted by RAM."""
+        import psutil
+        try:
+            from sentinel.game_detection_config import SYSTEM_PROCESSES, NON_GAME_BLACKLIST
+            excluded = set(SYSTEM_PROCESSES) | set(NON_GAME_BLACKLIST)
+        except Exception:
+            excluded = {"python.exe", "pythonw.exe", "fps_optimizer.exe"}
+
+        my_pid = os.getpid()
+        seen = {}
+        for p in psutil.process_iter(["pid", "name", "exe", "memory_info"], ad_value=None):
+            info = p.info
+            name = info.get("name")
+            if not name or info.get("pid") in (None, 0, 4, my_pid):
+                continue
+            name_lower = name.lower()
+            if name_lower in excluded:
+                continue
+            mem = info.get("memory_info")
+            rss_mb = (mem.rss / (1024 * 1024)) if mem else 0.0
+            exe = info.get("exe") or name
+            prev = seen.get(name_lower)
+            if prev is None or rss_mb > prev["memory_mb"]:
+                seen[name_lower] = {"name": name, "exe": exe, "memory_mb": rss_mb}
+        items = list(seen.values())
+        items.sort(key=lambda x: -x["memory_mb"])
+        return items
 
     def _get_manual_game_process(self) -> Optional[Dict[str, Any]]:
         if not self._manual_game_exe:
             return None
-        target_name = os.path.basename(self._manual_game_exe).lower()
+        target_raw = self._manual_game_exe.strip()
+        target_name = os.path.basename(target_raw).lower()
+        target_norm = os.path.normcase(os.path.normpath(target_raw)) if os.path.isabs(target_raw) else None
         import psutil
-        for p in psutil.process_iter(['name', 'exe', 'cmdline']):
+        for p in psutil.process_iter(["pid", "name", "exe"]):
             try:
-                name = p.info.get('name')
-                exe = p.info.get('exe')
-                if (name and name.lower() == target_name) or \
-                   (exe and os.path.basename(exe).lower() == target_name):
+                name = p.info.get("name")
+                exe = p.info.get("exe")
+                if target_norm and exe and os.path.normcase(os.path.normpath(exe)) == target_norm:
+                    return {"pid": p.pid, "name": name or os.path.basename(target_raw), "title": ""}
+                if name and name.lower() == target_name:
                     return {"pid": p.pid, "name": name, "title": ""}
+                if exe and os.path.basename(exe).lower() == target_name:
+                    return {"pid": p.pid, "name": name or os.path.basename(exe), "title": ""}
             except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess):
                 continue
             except Exception:
@@ -324,16 +383,19 @@ class AIBoostService:
             "detail": anomaly_detail,
         })
 
-        # 7. Game Detection
+        # 7. Selected Game Detection (lightweight user-chosen process match)
         game_status = "PASS"
-        game_detail = "No game detected (idle)"
+        game_detail = "No game selected"
         try:
-            game_info = get_foreground_game_process()
-            if game_info:
-                game_detail = f"Active: {game_info.get('name', '?')} (PID {game_info.get('pid', '?')})"
-            elif self._active_game_name:
-                game_detail = f"Last seen: {self._active_game_name}"
-                game_status = "WARN"
+            if self._manual_game_exe:
+                game_info = self._get_manual_game_process()
+                exe_label = os.path.basename(self._manual_game_exe)
+                if game_info:
+                    game_detail = f"Running: {exe_label} (PID {game_info.get('pid', '?')})"
+                else:
+                    game_detail = f"Waiting for {exe_label}"
+            else:
+                game_detail = "No game selected (choose a running app or .exe)"
         except Exception as e:
             game_detail = f"Detection error: {e}"
             game_status = "FAIL"
@@ -470,11 +532,15 @@ class AIBoostService:
 
     def _set_state(self, state: str, message: str = ""):
         self._state = state
+        if message:
+            self._status_msg = message
         if self._callback:
             try:
                 self._callback({
                     "state": state,
                     "message": message,
+                    "status_msg": self._status_msg,
+                    "last_observation": self._last_observation,
                     "actions_taken": self._actions_taken,
                     "last_action": self._last_action,
                     "active_game": self._active_game_name,
@@ -484,6 +550,40 @@ class AIBoostService:
                 })
             except Exception:
                 pass
+
+    def _sample_ai_row(self) -> Dict[str, Any]:
+        """Map SharedMetricsProvider snapshot keys to PerformanceAI feature keys."""
+        snap = self._collector.snapshot if getattr(self, "_collector", None) else {}
+        cpu_pct = float(snap.get("cpu_usage") or 0.0)
+        mem_pct = float(snap.get("ram_usage") or 0.0)
+
+        swap_pct = 0.0
+        disk_read_mb = 0.0
+        disk_write_mb = 0.0
+        try:
+            import psutil
+            swap_pct = float(psutil.swap_memory().percent)
+        except Exception:
+            pass
+        try:
+            import psutil
+            io = psutil.disk_io_counters()
+            if io is not None:
+                cur = (io.read_bytes, io.write_bytes)
+                if self._prev_disk is not None:
+                    disk_read_mb = max(0.0, (cur[0] - self._prev_disk[0]) / (1024.0 * 1024.0))
+                    disk_write_mb = max(0.0, (cur[1] - self._prev_disk[1]) / (1024.0 * 1024.0))
+                self._prev_disk = cur
+        except Exception:
+            pass
+
+        row = dict(snap)
+        row["cpu_percent"] = cpu_pct
+        row["mem_percent"] = mem_pct
+        row["swap_percent"] = swap_pct
+        row["disk_read_mb"] = disk_read_mb
+        row["disk_write_mb"] = disk_write_mb
+        return row
 
     def _apply_lowest_thread_priority(self):
         """Set current thread to THREAD_PRIORITY_LOWEST so it never steals CPU from games."""
@@ -518,7 +618,7 @@ class AIBoostService:
         if self._state == "BOOTSTRAPPING":
             if self._bootstrap_count < BOOTSTRAP_SAMPLES:
                 try:
-                    row = self._collector.snapshot
+                    row = self._sample_ai_row()
                     self._bootstrap_rows.append(row)
                     self._bootstrap_count += 1
                     self._set_state("BOOTSTRAPPING", f"Learning system baseline ({self._bootstrap_count}/{BOOTSTRAP_SAMPLES})…")
@@ -542,11 +642,8 @@ class AIBoostService:
         if self._state == "MONITORING" or self._state == "ACTING":
             try:
                 from ai_perf_booster.ai_engine import decide_actions
-                # 1. Check for active foreground game
-                if self._manual_game_exe:
-                    game_info = self._get_manual_game_process()
-                else:
-                    game_info = get_foreground_game_process()
+                # 1. Watch only the user-selected game (lightweight exact .exe/name match — no heavy guessing)
+                game_info = self._get_manual_game_process() if self._manual_game_exe else None
                     
                 if game_info:
                     game_pid = game_info["pid"]
@@ -556,18 +653,19 @@ class AIBoostService:
                         self._active_game_pid = game_pid
                         self._active_game_name = game_name
 
-                        # ── AGGRESSIVE ANTI-STUTTER LAUNCH SEQUENCE ──
+                        # ── ANTI-STUTTER LAUNCH SEQUENCE (log only actions that succeed) ──
                         flush_res = proactive_ram_flush(game_pid)
                         freed_mb = flush_res.get("freed_mb", 0)
+                        prio_res = boost_game_priority(game_pid)
+                        bg_res = lower_background_priority(exclude_pids=[game_pid])
 
-                        boost_game_priority(game_pid)
-                        lower_background_priority(exclude_pids=[game_pid])
-
+                        gpu_pref_ok = False
+                        fso_ok = False
                         try:
                             proc = __import__("psutil").Process(game_pid)
                             exe_path = proc.exe()
-                            set_game_gpu_preference(exe_path)
-                            disable_fullscreen_optimizations(exe_path)
+                            gpu_pref_ok = bool(set_game_gpu_preference(exe_path).get("success"))
+                            fso_ok = bool(disable_fullscreen_optimizations(exe_path).get("success"))
                         except Exception:
                             pass
 
@@ -584,14 +682,18 @@ class AIBoostService:
                             from services.benchmark_logger import get_history_service
                             hs = get_history_service()
                             hs.start_session(game_name=game_name, executable=game_name)
-                            hs.record_optimization("1.0ms High-Resolution Timer Locked")
-                            hs.record_optimization(f"Priority Elevated ({game_name})")
-                            hs.record_optimization("High Performance Power Plan Active")
-                            hs.record_optimization("Nagle's Algorithm Disabled (TCP_NODELAY)")
-                            hs.record_optimization("Xbox Game DVR Disabled")
-                            hs.record_optimization(f"Proactive RAM Flush: {freed_mb:.0f} MB freed")
-                            hs.record_optimization("GPU High-Performance Preference Set")
-                            hs.record_optimization("Fullscreen Optimizations Disabled")
+                            if self._timer_locked:
+                                hs.record_optimization("1.0ms High-Resolution Timer Locked")
+                            if prio_res.get("success"):
+                                hs.record_optimization(f"Priority Elevated ({game_name})")
+                            if bg_res.get("lowered", 0) > 0:
+                                hs.record_optimization(f"Deprioritized {bg_res['lowered']} Background Apps")
+                            if flush_res.get("success") or freed_mb > 0:
+                                hs.record_optimization(f"Proactive RAM Flush: {freed_mb:.0f} MB freed", freed_mb=freed_mb)
+                            if gpu_pref_ok:
+                                hs.record_optimization("GPU High-Performance Preference Set")
+                            if fso_ok:
+                                hs.record_optimization("Fullscreen Optimizations Disabled")
                         except Exception:
                             pass
 
@@ -613,8 +715,8 @@ class AIBoostService:
                     self._active_game_name = None
                     self._worker.interval = SAMPLE_INTERVAL_SEC
 
-                # 2. Sample telemetry instantaneously from SharedMetricsProvider
-                row = self._collector.snapshot
+                # 2. Sample telemetry mapped to PerformanceAI's feature keys
+                row = self._sample_ai_row()
 
                 # 3. Anomaly & pressure evaluation (<0.1ms)
                 anomaly = self.ai.detect_anomaly(row)
@@ -625,43 +727,45 @@ class AIBoostService:
                     if self._active_game_name:
                         fps_part = f" · {self._last_game_fps:.0f} FPS" if self._last_game_fps else ""
                         status_msg = (
-                            f"🎮 Stabilizing: {self._active_game_name}{fps_part} · "
-                            f"RAM {row.get('ram_usage', 0):.0f}% · 1ms Timer"
+                            f"Monitoring {self._active_game_name}{fps_part} · "
+                            f"RAM {row['mem_percent']:.0f}% · 1ms Timer"
                         )
                     elif self._manual_game_exe:
-                        import os
                         exe_name = os.path.basename(self._manual_game_exe)
                         status_msg = f"Waiting for [{exe_name}] to launch..."
                     else:
                         status_msg = (
-                            f"Sentinel active · 1ms Timer · "
-                            f"CPU {row.get('cpu_usage', 0):.0f}% · RAM {row.get('ram_usage', 0):.0f}%"
+                            f"Watching · CPU {row['cpu_percent']:.0f}% · "
+                            f"RAM {row['mem_percent']:.0f}% · 1ms Timer"
                         )
                     self._set_state("MONITORING", status_msg)
                 else:
-                    # Execute safe game-preserving actions
+                    # Monitor hands-off during MONITOR_ONLY; execute only when controller allows
                     self._execute_actions(actions, row)
 
             except Exception as e:
                 log.warning(f"Sentinel loop error: {e}")
 
     def _execute_actions(self, actions: list, row: dict):
-        """Execute non-disruptive optimizations while protecting the game."""
-        self._set_state("ACTING", f"Stabilizing system: {', '.join(actions)}")
-
+        """Execute allowed optimizations; in MONITOR_ONLY stay hands-off and record observations."""
         results = []
+        observed = []
         exclude_pids = [self._active_game_pid] if self._active_game_pid else []
 
         for action in actions:
             if self._worker.stop_event.is_set():
                 return
-                
+
             try:
                 from sentinel.intervention_controller import InterventionController
                 if not InterventionController.get_instance().check_legacy_allowed(action):
+                    observed.append(action)
                     continue
             except ImportError:
                 pass
+
+            if not results:
+                self._set_state("ACTING", f"Stabilizing system: {', '.join(actions)}")
 
             if action == "CLEAR_STANDBY_MEMORY":
                 try:
@@ -707,6 +811,16 @@ class AIBoostService:
             elif action == "REVIEW_PAGEFILE_SIZE":
                 results.append("Pagefile advisory logged")
 
+        if not results:
+            if observed:
+                self._last_observation = ", ".join(observed)
+                game_tag = f"[{self._active_game_name}] " if self._active_game_name else ""
+                self._set_state(
+                    "MONITORING",
+                    f"{game_tag}Pressure noted (hands-off): {self._last_observation}",
+                )
+            return
+
         self._actions_taken += 1
         self._last_action = " · ".join(results)
         self._last_action_time = time.time()
@@ -715,24 +829,24 @@ class AIBoostService:
         summary = f"{game_tag}Action #{self._actions_taken}: {self._last_action}"
         self._set_state("ACTING", summary)
 
-        # Anti-thrash cooldown to prevent hitching (responsive to stop)
-        if self._worker.stop_event.wait(COOLDOWN_SEC):
-            return
-
-        if not self._worker.stop_event.is_set():
-            if self._active_game_name:
-                self._set_state("MONITORING", f"🎮 Stabilizing: {self._active_game_name} · 1ms Timer")
-            else:
-                self._set_state("MONITORING", "Sentinel active · 1ms Timer Locked")
+        # Record timestamp cooldown without blocking the worker loop for 45s.
+        self._last_action_time = time.time()
+        if self._active_game_name:
+            self._set_state("MONITORING", f"Monitoring {self._active_game_name} · 1ms Timer")
+        else:
+            self._set_state("MONITORING", "Watching · 1ms Timer Locked")
 
 
 
 # ── Global Singleton Access ──────────────────────────────────────
 _sentinel_instance: Optional[AIBoostService] = None
+_sentinel_lock = threading.Lock()
 
 def get_ai_boost_service() -> AIBoostService:
-    """Return the shared AIBoostService singleton instance."""
+    """Return the shared AIBoostService singleton instance (thread-safe)."""
     global _sentinel_instance
     if _sentinel_instance is None:
-        _sentinel_instance = AIBoostService()
+        with _sentinel_lock:
+            if _sentinel_instance is None:
+                _sentinel_instance = AIBoostService()
     return _sentinel_instance

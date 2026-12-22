@@ -40,10 +40,17 @@ class NvmlBackend(GPUBackend):
         import pynvml
         self._nv = pynvml
         self._nv.nvmlInit()
-        self._handle = self._nv.nvmlDeviceGetHandleByIndex(0)
-        self._name = self._nv.nvmlDeviceGetName(self._handle)
-        if isinstance(self._name, bytes):
-            self._name = self._name.decode()
+        try:
+            self._handle = self._nv.nvmlDeviceGetHandleByIndex(0)
+            self._name = self._nv.nvmlDeviceGetName(self._handle)
+            if isinstance(self._name, bytes):
+                self._name = self._name.decode()
+        except Exception:
+            try:
+                self._nv.nvmlShutdown()
+            except Exception:
+                pass
+            raise
 
     def get_name(self) -> str:
         return self._name
@@ -99,25 +106,47 @@ class NvidiaSmiBackend(GPUBackend):
         self._last_query_time = 0.0
         self._last_temp = None
         self._last_usage = None
+        import threading
+        self._lock = threading.Lock()
 
     def _query(self) -> Tuple[Optional[float], Optional[float]]:
-        now = self._time.time()
-        if now - self._last_query_time < 0.9:
-            return self._last_temp, self._last_usage
+        with self._lock:
+            now = self._time.monotonic()
+            if self._last_query_time > 0.0 and (now - self._last_query_time) < 0.9:
+                return self._last_temp, self._last_usage
 
-        try:
-            result = subprocess.run(
-                self._CMD, capture_output=True, text=True, timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            parts = result.stdout.strip().split(", ")
-            self._last_temp = float(parts[1]) if len(parts) > 1 else None
-            self._last_usage = float(parts[2]) if len(parts) > 2 else None
-            self._last_query_time = now
-            return self._last_temp, self._last_usage
-        except Exception:
-            self._last_query_time = now
-            return None, None
+            try:
+                result = subprocess.run(
+                    self._CMD, capture_output=True, text=True, timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode != 0:
+                    self._last_temp = None
+                    self._last_usage = None
+                    self._last_query_time = now
+                    return None, None
+                parts = result.stdout.strip().split(", ")
+                temp = None
+                usage = None
+                if len(parts) > 1:
+                    try:
+                        temp = float(parts[1])
+                    except ValueError:
+                        temp = None
+                if len(parts) > 2:
+                    try:
+                        usage = float(parts[2])
+                    except ValueError:
+                        usage = None
+                self._last_temp = temp
+                self._last_usage = usage
+                self._last_query_time = now
+                return temp, usage
+            except Exception:
+                self._last_temp = None
+                self._last_usage = None
+                self._last_query_time = now
+                return None, None
 
     def get_name(self) -> str:
         return self._name
@@ -151,10 +180,12 @@ class WmiBackend(GPUBackend):
                         desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
                         desc_str = str(desc).strip()
                         if desc_str:
-                            self._name = desc_str
                             desc_upper = desc_str.upper()
                             if not any(kw in desc_upper for kw in ("INTEL", "MICROSOFT BASIC", "VEGA GRAPHICS")):
+                                self._name = desc_str
                                 return
+                            if self._name == "Unknown GPU" or "MICROSOFT BASIC" not in desc_upper:
+                                self._name = desc_str
                 except Exception:
                     pass
             if self._name != "Unknown GPU":

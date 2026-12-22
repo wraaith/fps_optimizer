@@ -80,6 +80,17 @@ def apply_transparency(
     is_windows = platform.system() == "Windows"
     pw = _get_pywinstyles() if is_windows else None
 
+    # Reset any prior colour-key or DWM style before applying the new mode.
+    try:
+        window.wm_attributes("-transparentcolor", "")
+    except Exception:
+        pass
+    if pw is not None and mode in ("solid", "transparent"):
+        try:
+            pw.apply_style(window, "normal")
+        except Exception:
+            pass
+
     # ── acrylic ──────────────────────────────────────────────────
     if mode == "acrylic":
         if pw is not None:
@@ -162,7 +173,7 @@ def _apply_solid(window, opacity: float, bg_color: str) -> str:
     """Apply a plain opaque background with alpha."""
     try:
         window.configure(bg=bg_color)
-        window.wm_attributes("-alpha", max(0.3, opacity))
+        window.wm_attributes("-alpha", max(0.0, min(1.0, opacity)))
     except Exception:
         pass
     return "solid"

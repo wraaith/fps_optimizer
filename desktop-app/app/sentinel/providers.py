@@ -78,11 +78,12 @@ class OverlayMetricsProvider(MonitorProvider):
         self._collector = legacy_overlay.MetricsCollector()
         
     def get_metrics(self) -> Dict[str, Any]:
-        return self._collector.snapshot
+        # Delegate to shared collector so metrics reflect real active telemetry.
+        return legacy_overlay.get_shared_metrics_collector().snapshot
 
 class BenchmarkProvider:
     def __init__(self):
-        self._logger = legacy_benchmark.BenchmarkLogger()
-        
+        self._service = legacy_benchmark.get_history_service()
+
     def log_fps(self, fps: float):
-        self._logger.feed_fps(fps)
+        self._service.record_fps_sample(fps)

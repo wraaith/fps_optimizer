@@ -204,18 +204,22 @@ class TweaksEngine:
         # Step 2: Apply primary & secondary through validated separate arguments
         try:
             cmd1 = ["netsh", "interface", "ip", "set", "dns", f"name={adp}", "static", str(primary)]
-            subprocess.run(cmd1, capture_output=True, text=True, timeout=8, creationflags=no_window)
+            r1 = subprocess.run(cmd1, capture_output=True, text=True, timeout=8, creationflags=no_window)
+            if r1.returncode != 0:
+                return {"success": False, "error": r1.stderr.strip() or r1.stdout.strip() or "netsh set dns failed"}
 
             if secondary:
                 cmd2 = ["netsh", "interface", "ip", "add", "dns", f"name={adp}", str(secondary), "index=2"]
-                subprocess.run(cmd2, capture_output=True, text=True, timeout=8, creationflags=no_window)
+                r2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=8, creationflags=no_window)
+                if r2.returncode != 0:
+                    return {"success": False, "error": r2.stderr.strip() or r2.stdout.strip() or "netsh add secondary dns failed"}
 
-            # Step 3: Post-apply verification
+            # Step 3: Post-apply verification (verify both primary and secondary if supplied)
             verify_res = self.capture_dns_settings(adp)
             current_servers = verify_res.get("servers", [])
-            verified = (primary in current_servers)
+            verified = (primary in current_servers) and (not secondary or secondary in current_servers)
 
-            # Step 4: Record in audit log
+            # Step 4: Record in audit log only when applied
             cid = self.snapshot_mgr.log_change(
                 category="dns",
                 setting_name=f"DNS ({provider_name})",
@@ -249,7 +253,9 @@ class TweaksEngine:
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             cmd = ["netsh", "interface", "ip", "set", "dns", f"name={adp}", "source=dhcp"]
-            subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=no_window)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=no_window)
+            if r.returncode != 0:
+                return {"success": False, "error": r.stderr.strip() or r.stdout.strip() or "netsh dhcp reset failed"}
 
             verify_res = self.capture_dns_settings(adp)
             verified = (verify_res.get("mode") == DNS_MODE_AUTO)
@@ -501,24 +507,24 @@ class TweaksEngine:
                 "Get-NetAdapter -Name $env:FPSOPT_ADP | "
                 "Set-NetAdapterPowerManagement -WakeOnMagicPacket Disabled -WakeOnPattern Disabled -ErrorAction SilentlyContinue"
             )
-            subprocess.run(
+            ps_proc = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True, text=True, timeout=10,
                 creationflags=no_window, env=env,
             )
-
+            ok = ps_proc.returncode == 0
             cid = self.snapshot_mgr.log_change(
                 category="adapter_power",
                 setting_name="[Experimental] NIC Energy-Efficient Ethernet & Power Sleep",
                 target=adp,
-                old_value="Enabled",
+                old_value="Unknown",
                 old_mode="manual",
                 new_value="Disabled",
                 reboot_required=False,
-                status=STATUS_VERIFIED,
-                verification_status="verified"
+                status=STATUS_APPLIED if ok else "failed",
+                verification_status="unverified"
             )
-            return {"success": True, "change_id": cid, "adapter": adp}
+            return {"success": ok, "change_id": cid, "adapter": adp, "error": None if ok else ps_proc.stderr.strip()}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
@@ -527,7 +533,7 @@ class TweaksEngine:
         r1 = self.apply_experimental_registry_tuning()
         r2 = self.apply_experimental_nagle_disable()
         return {
-            "success": r1.get("success", False) or r2.get("success", False),
+            "success": r1.get("success", False) and r2.get("success", False),
             "reboot_required": True,
             "error": r1.get("error") or r2.get("error")
         }
@@ -540,8 +546,9 @@ class TweaksEngine:
         self._ensure_baseline()
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            subprocess.run(["netsh", "winsock", "reset"], capture_output=True, text=True, timeout=10, creationflags=no_window)
-            subprocess.run(["netsh", "int", "ip", "reset"], capture_output=True, text=True, timeout=10, creationflags=no_window)
+            w = subprocess.run(["netsh", "winsock", "reset"], capture_output=True, text=True, timeout=10, creationflags=no_window)
+            ip = subprocess.run(["netsh", "int", "ip", "reset"], capture_output=True, text=True, timeout=10, creationflags=no_window)
+            ok = (w.returncode == 0 and ip.returncode == 0)
 
             cid = self.snapshot_mgr.log_change(
                 category="network_stack",
@@ -551,9 +558,14 @@ class TweaksEngine:
                 old_mode="manual",
                 new_value="Factory Defaults",
                 reboot_required=True,
-                status=STATUS_APPLIED,
+                status=STATUS_APPLIED if ok else "failed",
                 verification_status="unverified"
             )
-            return {"success": True, "change_id": cid, "reboot_required": True}
+            return {
+                "success": ok,
+                "change_id": cid,
+                "reboot_required": True,
+                "error": None if ok else (w.stderr.strip() or ip.stderr.strip() or "netsh reset failed (run as Admin)"),
+            }
         except Exception as e:
             return {"success": False, "error": str(e)}

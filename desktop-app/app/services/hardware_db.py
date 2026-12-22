@@ -93,11 +93,10 @@ def lookup_gpu(gpu_name: str) -> Dict[str, Any]:
                     continue
                 model_upper = model.upper()
                 short_model = re.sub(r'^(GEFORCE|RADEON|INTEL ARC|ARC)\s+', '', model_upper).strip()
-                if _contains_model(model_upper, name_upper) and len(model) > best_model_len:
-                    best_model_len = len(model)
-                    best_entry = entry
-                elif short_model and _contains_model(short_model, name_upper) and len(short_model) > best_model_len:
-                    best_model_len = len(short_model)
+                # Always compare normalized short_model length so vendor prefixes don't skew specificity.
+                match_len = len(short_model) if short_model else len(model_upper)
+                if (_contains_model(model_upper, name_upper) or (short_model and _contains_model(short_model, name_upper))) and match_len > best_model_len:
+                    best_model_len = match_len
                     best_entry = entry
 
         if best_entry is not None:

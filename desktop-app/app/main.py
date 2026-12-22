@@ -167,10 +167,16 @@ def main():
             launch_main_window()
     except Exception as e:
         import traceback
-        traceback.print_exc()
+        err_str = traceback.format_exc()
+        print(err_str, file=sys.stderr)
+        try:
+            with open(_CRASH_LOG, "a", encoding="utf-8") as f:
+                f.write(f"\n--- Startup Exception at {time.ctime()} ---\n{err_str}\n")
+        except Exception:
+            pass
         try:
             import tkinter.messagebox as mb
-            mb.showerror("FPS Optimizer Error", f"An error occurred while launching:\n\n{e}\n\n{traceback.format_exc()}")
+            mb.showerror("FPS Optimizer Error", f"An error occurred while launching:\n\n{e}\n\nDetails have been logged to crash.log.")
         except Exception:
             pass
 

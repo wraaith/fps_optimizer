@@ -108,7 +108,8 @@ class MetricRow(ctk.CTkFrame):
             self._value.configure(text_color=color)
 
         self._cur_value_text = text
-        self._cur_value_color = color
+        if color is not None:
+            self._cur_value_color = color
 
     def set_label(self, text: str) -> None:
         """Change the label text only if it actually changed."""
@@ -345,6 +346,8 @@ class ThemeToggleButton(ctk.CTkButton):
         )
 
     def _cycle(self) -> None:
+        if not self._theme_names:
+            return
         self._current_index = (self._current_index + 1) % len(self._theme_names)
         next_theme = self._theme_names[self._current_index]
         self._on_toggle(next_theme)

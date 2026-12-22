@@ -22,9 +22,10 @@ SYSTEM_PROCESSES = frozenset({
     "startmenuexperiencehost.exe", "applicationframehost.exe",
     "audiodg.exe", "shellexperiencehost.exe", "searchhost.exe",
     # Anti-cheat services & security daemons (Strictly Untouched)
-    "vgc.exe", "vgtray.exe", "riotclientservices.exe",
+    "vgc.exe", "vgk.exe", "vgtray.exe", "riotclientservices.exe",
     "easyanticheat.exe", "easyanticheat_eos.exe",
-    "beservice.exe", "battleye.exe",
+    "beservice.exe", "battleye.exe", "ricochet.exe", "punkbuster.exe",
+    "nissrv.exe", "smartscreen.exe",
 })
 
 # ── Caution Processes ──────────────────────────────────────────────────

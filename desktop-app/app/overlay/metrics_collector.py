@@ -108,6 +108,10 @@ class FrameTelemetryEngine:
             self.p95 = None
             self.p99 = None
             
+    def get_sample_count(self) -> int:
+        with self.lock:
+            return self._native_buf.len() if self._native_buf is not None else len(self.frame_samples)
+
     def _is_valid_identity(self, pid: int) -> bool:
         if self.identity is None or self.identity.pid != pid:
             return False
@@ -294,7 +298,7 @@ class FrameTelemetryEngine:
                     self.state = TelemetryState.COLLECTING_FRAMES
                     self.fps = None
                 else:
-                    self.fps = round(len(self.frame_samples) / elapsed, 1)
+                    self.fps = round((len(self.frame_samples) - 1) / elapsed, 1)
                     ms_values = sorted(s[1] for s in self.frame_samples)
                     try:
                         self.p50 = round(_py_percentile(ms_values, 50.0), 2)
@@ -571,6 +575,7 @@ class MetricsCollector:
 
         self._telemetry_engine = FrameTelemetryEngine(identity_check_interval=0.25)
         self._last_processed_wall_time = 0.0
+        self._last_ipc_write = 0.0
         
         self._presentmon_started = False
         
@@ -814,7 +819,10 @@ class MetricsCollector:
                         hs = get_history_service()
                         if hs.is_session_active and hs.is_sentinel_running():
                             hs.record_fps_sample(state["fps"])
-                        write_live_fps(state)
+                        # Throttle live_fps.json writes to ~4Hz instead of every rendered frame
+                        if now - self._last_ipc_write >= 0.25:
+                            self._last_ipc_write = now
+                            write_live_fps(state)
                     except Exception:
                         pass
             else:
@@ -932,14 +940,6 @@ class MetricsCollector:
                     data["ram_usage"] = psutil.virtual_memory().percent
                 except Exception:
                     data["ram_usage"] = None
-
-                try:
-                    from services.benchmark_logger import read_live_fps
-                    ipc_data = read_live_fps()
-                    # We no longer read live fps backward into MetricsCollector here, 
-                    # as FrameTelemetryEngine is the source of truth for the local instance.
-                except Exception:
-                    pass
 
                 with self._lock:
                     telemetry_state = self._telemetry_engine.get_state(current_wall_time=time.time(), last_processed_wall_time=self._last_processed_wall_time)

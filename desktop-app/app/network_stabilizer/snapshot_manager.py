@@ -183,16 +183,20 @@ class SnapshotManager:
             "adapter_settings": {}
         }
 
-        # 1. Capture DNS settings with separate mode and server list
+        # 1. Capture DNS settings accurately via InterfaceGuid NameServer registry value
         try:
             ps_dns = (
                 "Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { "
                 "  $alias = $_.InterfaceAlias; "
                 "  $addrs = $_.ServerAddresses; "
-                "  $ipconf = Get-DnsClient -InterfaceAlias $alias -ErrorAction SilentlyContinue; "
-                "  $isDhcp = $true; "
-                "  if ($ipconf -and $ipconf.ServerAddresses -and $ipconf.ServerAddresses.Count -gt 0) { $isDhcp = $false }; "
-                "  [PSCustomObject]@{ InterfaceAlias = $alias; Mode = $(if($isDhcp){'auto'}else{'manual'}); Addresses = ($addrs -join ',') } "
+                "  $na = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue; "
+                "  $ns = ''; "
+                "  if ($na -and $na.InterfaceGuid) { "
+                "    $p = Get-ItemProperty -Path (\"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\\" + $na.InterfaceGuid) -ErrorAction SilentlyContinue; "
+                "    if ($p -and $p.NameServer) { $ns = [string]$p.NameServer } "
+                "  }; "
+                "  $isManual = -not [string]::IsNullOrWhiteSpace($ns); "
+                "  [PSCustomObject]@{ InterfaceAlias = $alias; Mode = $(if($isManual){'manual'}else{'auto'}); Addresses = ($addrs -join ',') } "
                 "} | ConvertTo-Json -Compress"
             )
             proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_dns], capture_output=True, text=True, timeout=8, creationflags=no_window)
@@ -441,6 +445,12 @@ class SnapshotManager:
                     res["reason"] = f"Post-restore DNS query failed for {target}: {v_proc.stderr.strip()}"
                     self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "verification_failed", reason=res["reason"])
                     return res
+                if old_mode != DNS_MODE_AUTO and isinstance(old_val, list) and old_val:
+                    actual = {s.strip() for s in v_proc.stdout.split(",") if s.strip()}
+                    if str(old_val[0]) not in actual:
+                        res["reason"] = f"Post-restore DNS verification mismatch for {target}: expected {old_val[0]}, got {sorted(actual)}"
+                        self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "verification_failed", reason=res["reason"])
+                        return res
 
                 res["success"] = True
                 self.update_change_status(cid, STATUS_REVERTED, "verified", reason=res["details"])
@@ -707,15 +717,19 @@ class SnapshotManager:
                 self.update_change_status(cid, STATUS_SKIPPED, "manual_intervention_required", reason=res["reason"])
 
             else:
-                res["details"] = f"Setting '{setting}' restored to {old_val}"
-                res["success"] = True
-                self.update_change_status(cid, STATUS_REVERTED, "verified", reason=res["details"])
+                res["skipped"] = True
+                res["reason"] = f"No automated rollback handler for category '{cat}'"
+                self.update_change_status(cid, STATUS_SKIPPED, "unsupported_category", reason=res["reason"])
 
         except Exception as e:
             res["reason"] = str(e)
             self.update_change_status(cid, STATUS_ROLLBACK_FAILED, str(e), reason=res["reason"])
 
         return res
+
+    def get_current_state(self) -> Dict[str, Any]:
+        """Return a snapshot of the current ledger state for diagnostics."""
+        return self._load_state()
 
     def restore_previous_state(self, progress_callback=None) -> Dict[str, Any]:
         """

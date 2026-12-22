@@ -1,90 +1,103 @@
 import threading
 import logging
-from typing import Optional, Callable
+from typing import Callable, Optional
 
-log = logging.getLogger("ManagedWorker")
+logger = logging.getLogger(__name__)
+
 
 class ManagedWorker:
-    """
-    A cooperative, safe managed worker template replacing detached daemon threads.
-    It guarantees bounded joins, resource cleanup via finally blocks,
-    and uses threading.Event for all wait intervals (no time.sleep).
-    """
-    def __init__(self, name: str, interval: float, work_fn: Callable[[], None], cleanup_fn: Optional[Callable[[], None]] = None):
+    """A lifecycle-managed background worker thread with synchronized state transitions."""
+
+    def __init__(
+        self,
+        name: str,
+        work_fn: Callable,
+        interval: float = 1.0,
+        cleanup_fn: Optional[Callable] = None,
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ):
         self.name = name
-        self.interval = interval
         self.work_fn = work_fn
+        self.interval = interval
         self.cleanup_fn = cleanup_fn
+        self.on_error = on_error
+
         self.stop_event = threading.Event()
-        self.pause_event = threading.Event()  # If set, we are paused
+        self.pause_event = threading.Event()
+        self.pause_event.set()  # Set = running, Clear = paused
+
         self.thread: Optional[threading.Thread] = None
         self.lock = threading.Lock()
-        self.status = "IDLE"
-        self.last_error: Optional[Exception] = None
+        self.status = "IDLE"  # IDLE, RUNNING, PAUSED, STOPPING, STOPPED, ERROR
 
     def start(self) -> bool:
         with self.lock:
+            if self.status in ("RUNNING", "PAUSED") and self.thread and self.thread.is_alive():
+                return False
             if self.thread and self.thread.is_alive():
-                return False  # Already running
-            
+                return False
+
             self.stop_event.clear()
-            self.pause_event.clear()
+            self.pause_event.set()
             self.status = "RUNNING"
-            self.last_error = None
-            
-            # Using daemon=False here but relying on cooperative stop ensures cleanup
-            self.thread = threading.Thread(
-                target=self._run_wrapper,
-                name=self.name,
-                daemon=True  # Will still use daemon=True as safety net for GUI apps, but cooperative join is primary
-            )
+
+            self.thread = threading.Thread(target=self._run, name=self.name, daemon=True)
             self.thread.start()
             return True
 
-    def stop(self, timeout: float = 3.0) -> bool:
-        self.stop_event.set()
-        self.pause_event.clear()  # Resume so it can exit if paused
-        
-        if self.thread and self.thread.is_alive():
-            if self.thread is not threading.current_thread():
-                self.thread.join(timeout=timeout)
-                
-        is_stopped = not self.thread or not self.thread.is_alive()
-        if is_stopped:
-            self.status = "IDLE"
-        return is_stopped
+    def stop(self, timeout: float = 5.0):
+        with self.lock:
+            if self.status in ("IDLE", "STOPPED"):
+                return
+            self.status = "STOPPING"
+            self.stop_event.set()
+            self.pause_event.set()  # Wake up if paused
+            thread = self.thread
+
+        if thread and thread.is_alive() and threading.current_thread() != thread:
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.warning("Worker %s did not terminate cleanly within %ss", self.name, timeout)
+
+        with self.lock:
+            if self.status == "STOPPING":
+                self.status = "STOPPED"
 
     def pause(self):
-        self.pause_event.set()
-        self.status = "PAUSED"
+        with self.lock:
+            if self.status == "RUNNING":
+                self.pause_event.clear()
+                self.status = "PAUSED"
 
     def resume(self):
-        self.pause_event.clear()
-        if self.status == "PAUSED":
-            self.status = "RUNNING"
+        with self.lock:
+            if self.status == "PAUSED":
+                self.pause_event.set()
+                self.status = "RUNNING"
 
-    def _run_wrapper(self):
+    def _run(self):
         try:
             while not self.stop_event.is_set():
-                if self.pause_event.is_set():
-                    # If paused, just wait a bit and check again
-                    if self.stop_event.wait(0.5):
-                        break
-                    continue
-                
-                # Perform the actual work
-                self.work_fn()
-                
-                # Bounded wait instead of sleeping
-                if self.stop_event.wait(self.interval):
+                self.pause_event.wait()
+                if self.stop_event.is_set():
                     break
-        except Exception as error:
-            self.last_error = error
-            self.status = "ERROR"
-            log.exception(f"ManagedWorker {self.name} encountered an error: {error}")
+                self.work_fn()
+                self.stop_event.wait(self.interval)
+        except Exception as e:
+            logger.exception("Unhandled exception in worker %s: %s", self.name, e)
+            with self.lock:
+                self.status = "ERROR"
+            if self.on_error is not None:
+                try:
+                    self.on_error(e)
+                except Exception:
+                    pass
         finally:
             if self.cleanup_fn:
                 try:
                     self.cleanup_fn()
                 except Exception as e:
-                    log.error(f"Error in cleanup for {self.name}: {e}")
+                    logger.exception("Error in cleanup for worker %s: %s", self.name, e)
+            with self.lock:
+                if self.status != "ERROR":
+                    self.status = "STOPPED"

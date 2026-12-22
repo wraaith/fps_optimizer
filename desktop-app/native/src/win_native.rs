@@ -57,7 +57,7 @@ mod imp {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub fn enable_privilege(privilege_name: &str) -> bool {
+    fn set_privilege(privilege_name: &str, enabled: bool) -> bool {
         let mut raw_token: HANDLE = ptr::null_mut();
         let opened = unsafe {
             OpenProcessToken(
@@ -87,7 +87,7 @@ mod imp {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
                 Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
+                Attributes: if enabled { SE_PRIVILEGE_ENABLED } else { 0 },
             }],
         };
 
@@ -107,15 +107,19 @@ mod imp {
             return false;
         }
 
-        // AdjustTokenPrivileges returns TRUE even when ERROR_NOT_ALL_ASSIGNED is set.
         unsafe { GetLastError() == 0 }
+    }
+
+    pub fn enable_privilege(privilege_name: &str) -> bool {
+        set_privilege(privilege_name, true)
     }
 
     pub fn clear_standby_memory() -> (bool, Option<String>) {
         const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
         const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+        const PRIV: &str = "SeProfileSingleProcessPrivilege";
 
-        if !enable_privilege("SeProfileSingleProcessPrivilege") {
+        if !set_privilege(PRIV, true) {
             return (
                 false,
                 Some("Failed to enable SeProfileSingleProcessPrivilege. Run as admin.".to_string()),
@@ -131,6 +135,9 @@ mod imp {
             )
         };
 
+        // Disable privilege immediately after use (least privilege hygiene).
+        let _ = set_privilege(PRIV, false);
+
         if status != 0 {
             return (
                 false,
@@ -145,6 +152,9 @@ mod imp {
     }
 
     pub fn trim_process_working_set(pid: u32) -> bool {
+        if pid <= 4 {
+            return false;
+        }
         let access = PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA;
         let raw_proc = unsafe { OpenProcess(access, 0, pid) };
         let Some(proc_handle) = HandleGuard::new(raw_proc) else {
@@ -158,6 +168,7 @@ mod imp {
         let mut skipped = 0usize;
         for pid in pids {
             if pid <= 4 {
+                skipped += 1;
                 continue;
             }
             if trim_process_working_set(pid) {
@@ -212,23 +223,23 @@ pub fn enable_privilege(privilege_name: &str) -> bool {
 }
 
 /// Purge the Windows standby memory list using `NtSetSystemInformation`.
-/// Returns `(success, error_message)`.
+/// Releases the Python GIL during the blocking syscall.
 #[pyfunction]
-pub fn clear_standby_memory() -> (bool, Option<String>) {
-    imp::clear_standby_memory()
+pub fn clear_standby_memory(py: Python<'_>) -> (bool, Option<String>) {
+    py.detach(imp::clear_standby_memory)
 }
 
 /// Trim the working set of a single process by PID.
 #[pyfunction]
-pub fn trim_process_working_set(pid: u32) -> bool {
-    imp::trim_process_working_set(pid)
+pub fn trim_process_working_set(py: Python<'_>, pid: u32) -> bool {
+    py.detach(|| imp::trim_process_working_set(pid))
 }
 
-/// Trim working sets for a batch of PIDs in native code.
+/// Trim working sets for a batch of PIDs in native code with the GIL released.
 /// Returns `(trimmed_count, skipped_count)`.
 #[pyfunction]
-pub fn trim_working_sets_batch(pids: Vec<u32>) -> (usize, usize) {
-    imp::trim_working_sets_batch(pids)
+pub fn trim_working_sets_batch(py: Python<'_>, pids: Vec<u32>) -> (usize, usize) {
+    py.detach(|| imp::trim_working_sets_batch(pids))
 }
 
 /// Request higher Windows multimedia timer resolution (e.g. 1 ms).

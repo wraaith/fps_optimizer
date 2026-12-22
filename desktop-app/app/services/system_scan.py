@@ -329,18 +329,19 @@ _CACHED_STATIC_HARDWARE: Optional[Dict[str, Any]] = None
 def run_system_scan(cached: bool = False) -> Dict[str, Any]:
     """Run a system scan. Never raises — returns partial data on error.
 
-    Uses 100% stable Win32 Registry + psutil queries. Zero COM/WMI dependencies,
-    eliminating all ntdll heap corruption and IUnknown release crashes.
+    Uses Win32 Registry + psutil queries first, with optional OpenHardwareMonitor WMI
+    and WMI video-controller fallbacks when needed.
     """
     global _CACHED_STATIC_HARDWARE
 
     if cached and _CACHED_STATIC_HARDWARE is not None:
         result = dict(_CACHED_STATIC_HARDWARE)
-        # Update live RAM used and CPU percent quickly
         try:
             vm = psutil.virtual_memory()
             result["ram"] = dict(result["ram"])
             result["ram"]["used_gb"] = round((vm.total - vm.available) / (1024 ** 3), 1)
+            result["cpu"] = dict(result["cpu"])
+            result["cpu"]["usage_percent"] = psutil.cpu_percent(interval=None) or 0.0
         except Exception:
             pass
         return result
@@ -357,18 +358,16 @@ def run_system_scan(cached: bool = False) -> Dict[str, Any]:
         cpu_physical = 4
         cpu_usage = 0.0
 
-    # Enrich CPU data from the hardware database
+    # Enrich CPU data from the hardware database (keep rated TDP separate from live power)
     try:
         cpu_db = lookup_cpu(cpu_name)
         cpu_threads = cpu_db["threads"] or cpu_logical
-        live_power = get_live_cpu_power_wmi()
-        if live_power is not None:
-            cpu_tdp_w = live_power
-        else:
-            cpu_tdp_w = cpu_db["tdp_w"]
+        cpu_tdp_w = cpu_db["tdp_w"]
+        cpu_live_power_w = get_live_cpu_power_wmi()
     except Exception:
         cpu_threads = cpu_logical
         cpu_tdp_w = None
+        cpu_live_power_w = None
 
     # RAM
     try:

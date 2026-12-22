@@ -1,11 +1,8 @@
 """
-AI System Performance Booster — Ultra-Lightweight ML & Stability Engine
-Pure-NumPy statistical anomaly detector optimized for low-end hardware.
-Uses Z-score baseline deviation + Exponentially Weighted Moving Average (EWMA)
-velocity predictor to detect system pressure anomalies in microseconds
-with zero disk I/O and zero heavy dependencies.
-
-Designed to consume <2MB RAM with instant (<1ms) training.
+AI System Performance Booster — Lightweight Statistical Stability Engine
+Uses Rust native (``fps_optimizer_native``) Z-score baseline deviation with
+pure-Python fallback, plus Exponentially Weighted Moving Average (EWMA)
+velocity tracking. Zero NumPy, zero sklearn, zero disk I/O.
 """
 
 import math
@@ -93,7 +90,16 @@ class PerformanceAI:
         # Thresholds lowered for low-end systems (4-8GB RAM, budget CPUs)
         current_cpu = float(row.get("cpu_percent", 0) or 0)
         current_swap = float(row.get("swap_percent", 0) or 0)
-        if current_mem < 60.0 and current_cpu < 70.0 and current_swap < 30.0 and abs(mem_velocity) < 1.0:
+        current_disk_r = float(row.get("disk_read_mb", 0) or 0)
+        current_disk_w = float(row.get("disk_write_mb", 0) or 0)
+        if (
+            current_mem < 60.0
+            and current_cpu < 70.0
+            and current_swap < 30.0
+            and current_disk_r < 25.0
+            and current_disk_w < 25.0
+            and abs(mem_velocity) < 1.0
+        ):
             return {
                 "is_anomaly": False,
                 "anomaly_score": 0.0,
@@ -125,7 +131,7 @@ class PerformanceAI:
         """Forecast memory trend using EWMA trajectory."""
         if self._ewma_mem is None:
             return 0.0
-        velocity = (self._last_mem - self._ewma_mem) if self._last_mem else 0.0
+        velocity = (self._last_mem - self._ewma_mem) if self._last_mem is not None else 0.0
         return float(self._ewma_mem + (velocity * steps_ahead))
 
 
@@ -150,8 +156,9 @@ def decide_actions(row: dict, anomaly_result: dict, thresholds=None):
     is_anomaly = anomaly_result.get("is_anomaly", False)
     mem_velocity = anomaly_result.get("mem_velocity", 0.0)
 
-    # Trigger standby clear if memory is high, rapidly rising (+2% in one sample), or anomaly detected
-    if mem_percent > thresholds["mem_high"] or (mem_percent > 60 and mem_velocity > 1.5) or is_anomaly:
+    # Trigger standby clear if memory is high, rapidly rising (+1.5% in one sample),
+    # or an anomaly occurred while memory is meaningfully elevated.
+    if mem_percent > thresholds["mem_high"] or (mem_percent > 60 and mem_velocity > 1.5) or (is_anomaly and mem_percent > 55):
         actions.append("CLEAR_STANDBY_MEMORY")
 
     if swap_percent > thresholds["swap_high"]:

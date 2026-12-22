@@ -414,4 +414,3 @@ class OverlayWindow(ctk.CTkToplevel):
             self.destroy()
         except Exception:
             pass
-        os._exit(0)

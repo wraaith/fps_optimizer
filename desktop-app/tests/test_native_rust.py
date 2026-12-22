@@ -136,4 +136,4 @@ class TestNativeWinAPIs:
     def test_trim_invalid_pid_safe(self):
         trimmed, skipped = native.trim_working_sets_batch([0, 4, 99999999])
         assert trimmed == 0
-        assert skipped == 1
+        assert skipped == 3

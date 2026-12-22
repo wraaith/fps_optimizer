@@ -7,7 +7,7 @@ import re
 
 FEATURE_NAME = "Network Stabilizer"
 FEATURE_VERSION = "0.1.0"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = 2
 
 # Single compact state file inside the existing data directory
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
@@ -51,7 +51,7 @@ REGEX_POWER_GUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 
 # Host input validation regex: IPv4 or valid domain/hostname (RFC 1123)
 REGEX_IPV4 = re.compile(r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$")
-REGEX_HOSTNAME = re.compile(r"^(?![0-9]+$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-zA-Z0-9-]{1,63}(?<!-))*$")
+REGEX_HOSTNAME = re.compile(r"^(?!\d+(?:\.\d+)*$)(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-zA-Z0-9-]{1,63}(?<!-))*$")
 
 # ── Windows Registry Paths ─────────────────────────────────────────────
 REG_TCPIP_PARAMS = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"

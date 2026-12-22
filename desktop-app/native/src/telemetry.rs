@@ -51,43 +51,44 @@ pub fn normalise_header(value: &str) -> String {
         .collect()
 }
 
-/// Parse a CSV numeric field safely, stripping common units and separators.
+/// Parse a CSV numeric field safely, stripping common units/separators and rejecting NaN/Inf.
 pub fn parse_float_str(value: &str) -> Option<f64> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // Fast path for normal numeric strings without units or commas
+    let parse_finite = |s: &str| -> Option<f64> {
+        let s = s.trim();
+        if s.is_empty()
+            || matches!(
+                s.to_ascii_lowercase().as_str(),
+                "na" | "n/a" | "null" | "none" | "-" | "nan" | "inf" | "+inf" | "-inf" | "infinity"
+            )
+        {
+            return None;
+        }
+        s.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+
     if !trimmed.contains(',')
         && !trimmed.contains('%')
         && !trimmed.contains(" ms")
+        && !trimmed.contains(" MS")
         && !trimmed.contains(" W")
+        && !trimmed.contains(" w")
     {
-        if matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "na" | "n/a" | "null" | "none" | "-"
-        ) {
-            return None;
-        }
-        return trimmed.parse::<f64>().ok();
+        return parse_finite(trimmed);
     }
 
     let cleaned = trimmed
         .replace(',', "")
         .replace(" ms", "")
+        .replace(" MS", "")
         .replace(" W", "")
+        .replace(" w", "")
         .replace('%', "");
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty()
-        || matches!(
-            cleaned.to_ascii_lowercase().as_str(),
-            "na" | "n/a" | "null" | "none" | "-"
-        )
-    {
-        return None;
-    }
-    cleaned.parse::<f64>().ok()
+    parse_finite(&cleaned)
 }
 
 #[pyfunction]
@@ -96,7 +97,7 @@ pub fn parse_float(value: Option<&str>) -> Option<f64> {
     value.and_then(parse_float_str)
 }
 
-/// Split a CSV line handling double-quoted fields without allocating per-row dicts.
+/// Split a CSV line handling double-quoted fields (including leading whitespace before quotes).
 fn split_csv_fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let bytes = line.as_bytes();
@@ -104,6 +105,9 @@ fn split_csv_fields(line: &str) -> Vec<String> {
     let n = bytes.len();
 
     while i <= n {
+        while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
         if i == n {
             if !fields.is_empty() {
                 fields.push(String::new());
@@ -130,8 +134,7 @@ fn split_csv_fields(line: &str) -> Vec<String> {
                 }
             }
             fields.push(val.trim().to_string());
-            // Advance past comma if present
-            while i < n && bytes[i] != b',' {
+            while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
                 i += 1;
             }
             if i < n && bytes[i] == b',' {
@@ -156,6 +159,15 @@ fn split_csv_fields(line: &str) -> Vec<String> {
     fields
 }
 
+type ParsedPresentMonRow = (
+    Option<String>,
+    Option<u32>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
+
 /// Zero-dict PresentMon CSV parser using precomputed column indices.
 #[pyclass]
 pub struct PresentMonHeaderMap {
@@ -169,6 +181,13 @@ pub struct PresentMonHeaderMap {
     gpu_power_idx: Option<usize>,
 }
 
+const APP_HEADERS: &[&str] = &["application", "applicationname", "processname"];
+const MS_BETWEEN_HEADERS: &[&str] = &["msbetweenpresents", "msbetweenpresent"];
+const PRESENT_START_HEADERS: &[&str] = &["presentstarttime", "presentstart", "timeinseconds"];
+const PID_HEADERS: &[&str] = &["processid"];
+const CPU_POWER_HEADERS: &[&str] = &["cpupowerw", "cpupower"];
+const GPU_POWER_HEADERS: &[&str] = &["gpupowerw", "gpupower"];
+
 impl PresentMonHeaderMap {
     fn find_index(norm_headers: &[String], candidates: &[&str]) -> Option<usize> {
         for cand in candidates {
@@ -180,19 +199,9 @@ impl PresentMonHeaderMap {
     }
 }
 
-type ParsedPresentMonRow = (
-    Option<String>,
-    Option<u32>,
-    Option<f64>,
-    Option<f64>,
-    Option<f64>,
-    Option<f64>,
-);
-
 #[pymethods]
 impl PresentMonHeaderMap {
     /// Attempt to parse a CSV line as a PresentMon header row.
-    /// Returns `None` if the line does not contain required PresentMon columns.
     #[staticmethod]
     pub fn from_line(line: &str) -> Option<Self> {
         let trimmed = line.trim();
@@ -204,22 +213,21 @@ impl PresentMonHeaderMap {
             return None;
         }
         let norm_headers: Vec<String> = raw_fields.iter().map(|f| normalise_header(f)).collect();
-        let has_app = norm_headers.iter().any(|h| h == "application");
-        let has_timing = norm_headers
-            .iter()
-            .any(|h| h == "msbetweenpresents" || h == "msbetweenpresent" || h == "presentstart");
-        if !has_app || !has_timing {
+        let app_idx = Self::find_index(&norm_headers, APP_HEADERS);
+        let ms_between_idx = Self::find_index(&norm_headers, MS_BETWEEN_HEADERS);
+        let present_start_idx = Self::find_index(&norm_headers, PRESENT_START_HEADERS);
+        if app_idx.is_none() || (ms_between_idx.is_none() && present_start_idx.is_none()) {
             return None;
         }
 
         Some(Self {
             col_count: norm_headers.len(),
-            app_idx: Self::find_index(&norm_headers, &["application", "applicationname", "processname"]),
-            pid_idx: Self::find_index(&norm_headers, &["processid"]),
-            ms_between_idx: Self::find_index(&norm_headers, &["msbetweenpresents", "msbetweenpresent"]),
-            present_start_idx: Self::find_index(&norm_headers, &["presentstarttime", "presentstart", "timeinseconds"]),
-            cpu_power_idx: Self::find_index(&norm_headers, &["cpupowerw", "cpupower"]),
-            gpu_power_idx: Self::find_index(&norm_headers, &["gpupowerw", "gpupower"]),
+            app_idx,
+            pid_idx: Self::find_index(&norm_headers, PID_HEADERS),
+            ms_between_idx,
+            present_start_idx,
+            cpu_power_idx: Self::find_index(&norm_headers, CPU_POWER_HEADERS),
+            gpu_power_idx: Self::find_index(&norm_headers, GPU_POWER_HEADERS),
         })
     }
 
@@ -259,6 +267,7 @@ pub struct FrameBuffer {
     min_elapsed_seconds: f64,
     max_samples: usize,
     samples: VecDeque<(f64, f64)>,
+    has_frame: bool,
     last_present_start: f64,
     scratch: Vec<f64>,
 }
@@ -274,12 +283,23 @@ impl FrameBuffer {
         max_samples: usize,
     ) -> Self {
         let cap = max_samples.max(1);
+        let win = if window_seconds.is_finite() && window_seconds > 0.0 {
+            window_seconds
+        } else {
+            2.0
+        };
+        let min_el = if min_elapsed_seconds.is_finite() && min_elapsed_seconds > 0.0 {
+            min_elapsed_seconds
+        } else {
+            0.5
+        };
         Self {
-            window_seconds,
-            min_valid_frames,
-            min_elapsed_seconds,
+            window_seconds: win,
+            min_valid_frames: min_valid_frames.max(2),
+            min_elapsed_seconds: min_el,
             max_samples: cap,
             samples: VecDeque::with_capacity(cap),
+            has_frame: false,
             last_present_start: 0.0,
             scratch: Vec::with_capacity(cap),
         }
@@ -287,6 +307,7 @@ impl FrameBuffer {
 
     pub fn reset(&mut self) {
         self.samples.clear();
+        self.has_frame = false;
         self.last_present_start = 0.0;
     }
 
@@ -307,18 +328,18 @@ impl FrameBuffer {
         if !present_start.is_finite() {
             return (false, false);
         }
-        if present_start <= self.last_present_start {
+        if self.has_frame && present_start <= self.last_present_start {
             return (false, false);
         }
 
         let mut discontinuity = false;
-        if present_start - self.last_present_start > self.window_seconds {
+        if self.has_frame && present_start - self.last_present_start > self.window_seconds {
             discontinuity = !self.samples.is_empty();
             self.samples.clear();
         }
+        self.has_frame = true;
         self.last_present_start = present_start;
 
-        // Prune stale samples relative to the incoming timestamp
         while let Some(&(ts, _)) = self.samples.front() {
             if present_start - ts > self.window_seconds {
                 self.samples.pop_front();
@@ -336,18 +357,22 @@ impl FrameBuffer {
 
     /// Compute `(ready, fps, p50_ms, p95_ms, p99_ms)` using a reusable sort buffer.
     pub fn compute_metrics(&mut self) -> (bool, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-        if self.samples.len() < self.min_valid_frames {
+        if self.samples.len() < self.min_valid_frames || self.samples.len() < 2 {
             return (false, None, None, None, None);
         }
 
-        let first_ts = self.samples.front().unwrap().0;
-        let last_ts = self.samples.back().unwrap().0;
+        let (Some(&(first_ts, _)), Some(&(last_ts, _))) =
+            (self.samples.front(), self.samples.back())
+        else {
+            return (false, None, None, None, None);
+        };
         let elapsed = last_ts - first_ts;
-        if elapsed < self.min_elapsed_seconds {
+        if !elapsed.is_finite() || elapsed <= 0.0 || elapsed < self.min_elapsed_seconds {
             return (false, None, None, None, None);
         }
 
-        let fps = round_dp(self.samples.len() as f64 / elapsed, 1);
+        // N frame timestamps span (N - 1) intervals.
+        let fps = round_dp((self.samples.len() - 1) as f64 / elapsed, 1);
 
         self.scratch.clear();
         self.scratch.extend(self.samples.iter().map(|&(_, ms)| ms));

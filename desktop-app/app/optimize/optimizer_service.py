@@ -494,28 +494,50 @@ def set_sysmain_enabled(enable: bool) -> dict:
 def get_memory_breakdown() -> dict:
     """
     Get a detailed breakdown of system memory.
-    Returns dict with: total_mb, available_mb, used_mb, percent,
-    cached_approx_mb (estimated standby + modified from total - available - active).
+    Returns dict with: total_mb, available_mb, used_mb, percent, cached_approx_mb.
+    Uses Windows GetPerformanceInfo SystemCache when available (never invents 0.7 * available).
     """
     vm = psutil.virtual_memory()
     total_mb = vm.total / (1024 * 1024)
     avail_mb = vm.available / (1024 * 1024)
     used_mb = vm.used / (1024 * 1024)
 
-    # Windows exposes "available" = free + standby (reclaimable).
-    # "used" = active + wired. The gap is standby + modified cache.
-    # cached_approx = total - used - free_approx
-    # On Windows, psutil gives us vm.available which includes standby.
-    # free = available, so standby_approx = available - truly_free
-    # We can estimate using the percent field:
-    cached_approx_mb = max(0, total_mb - used_mb - (avail_mb * 0.3))
+    cached_mb = 0.0
+    if os.name == "nt":
+        try:
+            class _PERFORMANCE_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("CommitTotal", ctypes.c_size_t),
+                    ("CommitLimit", ctypes.c_size_t),
+                    ("CommitPeak", ctypes.c_size_t),
+                    ("PhysicalTotal", ctypes.c_size_t),
+                    ("PhysicalAvailable", ctypes.c_size_t),
+                    ("SystemCache", ctypes.c_size_t),
+                    ("KernelTotal", ctypes.c_size_t),
+                    ("KernelPaged", ctypes.c_size_t),
+                    ("KernelNonpaged", ctypes.c_size_t),
+                    ("PageSize", ctypes.c_size_t),
+                    ("HandleCount", wintypes.DWORD),
+                    ("ProcessCount", wintypes.DWORD),
+                    ("ThreadCount", wintypes.DWORD),
+                ]
+            pi = _PERFORMANCE_INFORMATION()
+            pi.cb = ctypes.sizeof(pi)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            psapi.GetPerformanceInfo.argtypes = [ctypes.POINTER(_PERFORMANCE_INFORMATION), wintypes.DWORD]
+            psapi.GetPerformanceInfo.restype = wintypes.BOOL
+            if psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+                cached_mb = (pi.SystemCache * pi.PageSize) / (1024 * 1024)
+        except Exception:
+            cached_mb = 0.0
 
     return {
         "total_mb": total_mb,
         "available_mb": avail_mb,
         "used_mb": used_mb,
         "percent": vm.percent,
-        "cached_approx_mb": cached_approx_mb,
+        "cached_approx_mb": cached_mb,
     }
 
 
@@ -710,44 +732,38 @@ def activate_high_performance_power() -> dict:
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     try:
-        # Save current active power scheme
-        result = subprocess.run(
-            ["powercfg", "/getactivescheme"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=no_window
-        )
-        if result.returncode == 0:
-            for part in result.stdout.split():
-                # GUID format: 8-4-4-4-12 hex chars
-                if len(part) == 36 and part.count("-") == 4:
-                    _original_power_scheme = part
-                    break
+        # Save current active power scheme only if not already captured
+        if not _original_power_scheme:
+            result = subprocess.run(
+                ["powercfg", "/getactivescheme"],
+                capture_output=True, text=True, timeout=5,
+                creationflags=no_window
+            )
+            if result.returncode == 0:
+                for part in result.stdout.split():
+                    if len(part) == 36 and part.count("-") == 4:
+                        _original_power_scheme = part
+                        break
 
-        # Try Ultimate Performance first (hidden on some systems)
-        ULTIMATE_GUID = "e9a42b02-d5df-448d-aa00-03f14749eb61"
+        # Prefer High Performance directly (avoids duplicating Ultimate scheme on every call)
         HIGH_PERF_GUID = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+        ULTIMATE_GUID = "e9a42b02-d5df-448d-aa00-03f14749eb61"
 
-        # Attempt to unhide Ultimate Performance
-        subprocess.run(
-            ["powercfg", "/duplicatescheme", ULTIMATE_GUID],
-            capture_output=True, text=True, timeout=5,
-            creationflags=no_window
-        )
-
-        # Try setting Ultimate first, fall back to High Performance
         result = subprocess.run(
             ["powercfg", "/setactive", ULTIMATE_GUID],
             capture_output=True, text=True, timeout=5,
             creationflags=no_window
         )
+        chosen = "ultimate"
         if result.returncode != 0:
             result = subprocess.run(
                 ["powercfg", "/setactive", HIGH_PERF_GUID],
                 capture_output=True, text=True, timeout=5,
                 creationflags=no_window
             )
+            chosen = "high_performance"
 
-        return {"success": result.returncode == 0, "scheme": "ultimate_or_high_perf"}
+        return {"success": result.returncode == 0, "scheme": chosen if result.returncode == 0 else None}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -794,9 +810,11 @@ def disable_nagle_algorithm() -> dict:
                         winreg.SetValueEx(subkey, "TCPNoDelay", 0, winreg.REG_DWORD, 1)
                         modified += 1
                     i += 1
+                except PermissionError as e:
+                    return {"success": False, "interfaces_modified": modified, "error": f"Admin privileges required: {e}"}
                 except OSError:
                     break
-        return {"success": True, "interfaces_modified": modified}
+        return {"success": modified > 0, "interfaces_modified": modified}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -1094,10 +1112,9 @@ def get_network_status() -> dict:
             creationflags=no_window
         )
         for line in ping_result.stdout.splitlines():
-            if "average" in line.lower() or "Average" in line:
-                # Extract average ms value
+            if "average" in line.lower():
                 import re
-                match = re.search(r"(\d+)\s*ms", line)
+                match = re.search(r"average\s*=\s*(\d+)\s*ms", line, re.IGNORECASE)
                 if match:
                     info["latency_ms"] = int(match.group(1))
                 break

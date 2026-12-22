@@ -41,22 +41,18 @@ class DNSIntervention:
         if "baseline" in baseline:
             old_dns = baseline["baseline"].get("dns", {}).get(adapter_id)
             
-        # Call provider
+        # Call provider (TweaksEngine takes primary, secondary, provider_name)
         if mode and "dhcp" in str(mode).lower():
             res = self.te.revert_dns_to_dhcp()
         else:
-            res = self.te.apply_dns_servers(adapter_id, servers, "Sentinel DNS")
-            
+            if not servers or not isinstance(servers, list):
+                return InterventionResult(status="failed", operation="dns", reason="Missing DNS servers list")
+            primary = str(servers[0])
+            secondary = str(servers[1]) if len(servers) > 1 else None
+            res = self.te.apply_dns_servers(primary, secondary, "Sentinel DNS")
+
         if res.get("success"):
-            # Record change for rollback
-            change = {
-                "category": "dns",
-                "target": adapter_id,
-                "old_mode": old_dns.get("mode") if old_dns else "auto",
-                "old_value": old_dns.get("servers") if old_dns else ["dhcp"],
-            }
-            self.sm.record_change(change)
-            
+            # TweaksEngine already records the ledger entry with post-apply verification.
             return InterventionResult(
                 status="applied",
                 operation="dns",
@@ -80,40 +76,46 @@ class PowerPlanIntervention:
         baseline = self.sm.ensure_baseline_snapshot()
         old_power = None
         if "baseline" in baseline:
-            old_power = baseline["baseline"].get("power_plan", {}).get("active_guid")
-            
+            old_power = baseline["baseline"].get("power_plan", {}).get("guid")
+
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if not old_power:
             # Try to get it now if missing from baseline
             try:
-                p_active = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True, timeout=5)
+                p_active = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True, timeout=5, creationflags=no_window)
                 if p_active.returncode == 0:
                     import re
-                    match = re.search(r"GUID:\s+([a-fA-F0-9\-]+)", p_active.stdout)
+                    match = re.search(r"GUID:\s+([a-fA-F0-9\-]{36})", p_active.stdout)
                     if match:
                         old_power = match.group(1)
             except Exception:
                 pass
-                
+
         if not old_power:
-            old_power = "381b4222-f694-41f0-9685-ff5bb260df2e" # Balanced fallback
-            
+            old_power = "381b4222-f694-41f0-9685-ff5bb260df2e"  # Balanced fallback
+
+        from network_stabilizer.constants import REGEX_POWER_GUID
+        if not REGEX_POWER_GUID.match(str(requested_guid)):
+            return InterventionResult(status="failed", operation="power_plan", reason="Invalid power plan GUID format")
+
         # Handle access denied and missing plans during set
         try:
-            # Check if requested GUID exists
-            p_list = subprocess.run(["powercfg", "/list"], capture_output=True, text=True, timeout=5)
+            p_list = subprocess.run(["powercfg", "/list"], capture_output=True, text=True, timeout=5, creationflags=no_window)
             if requested_guid.lower() not in p_list.stdout.lower():
                 return InterventionResult(status="failed", operation="power_plan", reason="Requested power plan not found on system")
-                
-            p = subprocess.run(["powercfg", "/setactive", requested_guid], capture_output=True, text=True, timeout=5)
+
+            p = subprocess.run(["powercfg", "/setactive", requested_guid], capture_output=True, text=True, timeout=5, creationflags=no_window)
             if p.returncode != 0:
                 return InterventionResult(status="failed", operation="power_plan", reason=f"Access Denied or Failed: {p.stderr.strip()}")
         except Exception as e:
             return InterventionResult(status="failed", operation="power_plan", reason=f"Error: {e}")
-            
+
         # Record for rollback
         self.sm.record_change({
             "category": "power_plan",
-            "old_value": old_power
+            "setting_name": "Power Scheme",
+            "old_value": old_power,
+            "new_value": requested_guid,
         })
         
         return InterventionResult(
@@ -403,22 +405,29 @@ class ProcessCleanupIntervention:
                 system_changed=False
             )
             
-        if token_mgr:
-            val_res = token_mgr.consume_token(
-                token=token,
-                pid=target_pid,
-                exe_path=p_exe,
-                create_time=p_ctime,
+        if token_mgr is None:
+            return InterventionResult(
+                status="blocked",
                 operation="process_cleanup",
-                session_id=current_session_id
+                reason="Token manager unavailable — refusing unverified termination",
+                system_changed=False
             )
-            if str(val_res) != "valid":
-                return InterventionResult(
-                    status="identity_changed" if str(val_res) == "identity_mismatch" else "blocked",
-                    operation="process_cleanup",
-                    reason=f"Token validation failed: {val_res}",
-                    system_changed=False
-                )
+
+        val_res = token_mgr.consume_token(
+            token=token,
+            pid=target_pid,
+            exe_path=p_exe,
+            create_time=p_ctime,
+            operation="process_cleanup",
+            session_id=current_session_id
+        )
+        if str(val_res) != "valid":
+            return InterventionResult(
+                status="identity_changed" if str(val_res) == "identity_mismatch" else "blocked",
+                operation="process_cleanup",
+                reason=f"Token validation failed: {val_res}",
+                system_changed=False
+            )
                 
         try:
             proc.terminate()

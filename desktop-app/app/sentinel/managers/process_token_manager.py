@@ -2,6 +2,7 @@ import os
 import secrets
 import threading
 import time
+from collections import deque
 from enum import Enum
 from typing import Dict, Any
 
@@ -24,6 +25,7 @@ class ProcessTokenManager:
         self.session_id = session_id
         self._tokens: Dict[str, Dict[str, Any]] = {}
         self._consumed_tokens: set = set()
+        self._consumed_order: deque = deque(maxlen=2048)
         self._lock = threading.Lock()
         
     def reset(self):
@@ -31,6 +33,7 @@ class ProcessTokenManager:
         with self._lock:
             self._tokens.clear()
             self._consumed_tokens.clear()
+            self._consumed_order.clear()
             
     def generate_token(
         self,
@@ -83,6 +86,10 @@ class ProcessTokenManager:
                 return TokenValidationResult.ALREADY_CONSUMED
                 
             data = self._tokens.pop(token)
+            if len(self._consumed_order) == self._consumed_order.maxlen:
+                evicted = self._consumed_order.popleft()
+                self._consumed_tokens.discard(evicted)
+            self._consumed_order.append(token)
             self._consumed_tokens.add(token)
             
         # Check expiration using monotonic time

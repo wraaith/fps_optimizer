@@ -84,6 +84,8 @@ def _string_similarity(a: str, b: str) -> float:
     so there is no need for two separate functions.
     """
     a_norm, b_norm = _normalize(a), _normalize(b)
+    if not a_norm or not b_norm:
+        return 0.0
     if a_norm == b_norm:
         return 1.0
 

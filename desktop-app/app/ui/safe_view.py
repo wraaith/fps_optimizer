@@ -1,74 +1,130 @@
 import logging
+import queue
+import threading
+import tkinter as tk
+from typing import Callable
+
+logger = logging.getLogger(__name__)
+
 
 class SafeViewMixin:
     """
-    A mixin to provide safe Tkinter lifecycle management for views.
-    Guarantees that asynchronous callbacks, theme listeners, and background
-    workers won't trigger exceptions if the view is destroyed.
+    Mixin for CustomTkinter views providing lifecycle-safe, thread-safe UI callbacks
+    with automatic pruning and guaranteed cancellation upon destroy().
     """
-    def __init__(self, *args, **kwargs):
-        # We must call super().__init__ to propagate cooperative inheritance (MRO)
-        super().__init__(*args, **kwargs)
-        if not hasattr(self, "_is_destroyed"):
-            self._is_destroyed = False
-        if not hasattr(self, "_after_ids"):
-            self._after_ids = set()
 
     def _init_safe_view(self):
-        """Must be called in the view's __init__ to initialize state."""
         self._is_destroyed = False
         self._after_ids = set()
+        self._after_lock = threading.Lock()
+        self._ui_queue = queue.Queue()
+        self._pump_scheduled = False
 
-    def is_view_alive(self) -> bool:
-        """Check if the view is still active and exists in Tkinter."""
-        if getattr(self, "_is_destroyed", True):
-            return False
+    def _drain_ui_queue(self):
+        with self._after_lock:
+            self._pump_scheduled = False
+        if self._is_destroyed:
+            return
         try:
-            return bool(self.winfo_exists())
-        except Exception:
-            return False
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        while True:
+            try:
+                callback, args, kwargs = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(*args, **kwargs)
+            except tk.TclError:
+                pass
+            except Exception as e:
+                cb_name = getattr(callback, "__name__", repr(callback))
+                logger.exception("UI callback error in %s: %s", cb_name, e)
 
-    def schedule_ui_callback(self, delay_ms: int, callback, *args):
-        """Schedule an after() callback that won't fire if the view is destroyed."""
-        if not self.is_view_alive():
-            return None
+    def schedule_ui_callback(self, delay_ms: int, callback: Callable, *args, **kwargs) -> str:
+        """Schedule a callback safely from either the main thread or background threads."""
+        if getattr(self, "_is_destroyed", True):
+            return ""
 
-        def guarded_callback():
-            if not self.is_view_alive():
+        if threading.current_thread() is not threading.main_thread() and delay_ms <= 0:
+            self._ui_queue.put((callback, args, kwargs))
+            with self._after_lock:
+                if self._pump_scheduled:
+                    return "queued"
+                self._pump_scheduled = True
+            try:
+                after_id = self.after(0, self._drain_ui_queue)
+                with self._after_lock:
+                    self._after_ids.add(after_id)
+                return after_id
+            except Exception:
+                with self._after_lock:
+                    self._pump_scheduled = False
+                return ""
+
+        holder = [None]
+
+        def _safe_wrapper():
+            aid = holder[0]
+            if aid is not None:
+                with self._after_lock:
+                    self._after_ids.discard(aid)
+            if getattr(self, "_is_destroyed", True):
                 return
             try:
-                callback(*args)
+                if not self.winfo_exists():
+                    return
+                callback(*args, **kwargs)
+            except tk.TclError:
+                pass
             except Exception as e:
-                logging.warning(f"[SafeView] Exception in scheduled callback {callback.__name__}: {e}")
+                cb_name = getattr(callback, "__name__", repr(callback))
+                logger.exception("UI callback error in %s: %s", cb_name, e)
 
         try:
-            callback_id = self.after(delay_ms, guarded_callback)
-            self._after_ids.add(callback_id)
-            return callback_id
+            if not self.winfo_exists():
+                return ""
+            after_id = self.after(delay_ms, _safe_wrapper)
+            holder[0] = after_id
+            with self._after_lock:
+                self._after_ids.add(after_id)
+            return after_id
+        except tk.TclError:
+            return ""
         except Exception:
-            return None
+            return ""
 
     def cancel_all_ui_callbacks(self):
-        """Cancel all pending after() callbacks requested via schedule_ui_callback."""
-        if not hasattr(self, "_after_ids"):
-            return
-            
-        for callback_id in tuple(self._after_ids):
+        """Cancel all pending scheduled UI callbacks."""
+        with self._after_lock:
+            ids = list(self._after_ids)
+            self._after_ids.clear()
+            self._pump_scheduled = False
+        for after_id in ids:
             try:
-                self.after_cancel(callback_id)
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
             except Exception:
                 pass
-        self._after_ids.clear()
+        if hasattr(self, "_ui_queue"):
+            while True:
+                try:
+                    self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
 
     def destroy(self):
-        """Safely destroy the view and cancel all callbacks."""
+        """Mark view destroyed, cancel all callbacks, and destroy the underlying widget."""
         if getattr(self, "_is_destroyed", False):
             return
-            
         self._is_destroyed = True
         self.cancel_all_ui_callbacks()
-        
         try:
             super().destroy()
+        except tk.TclError:
+            pass
         except Exception:
             pass

@@ -184,10 +184,11 @@ def get_hardware_predicted_fps(game_name: str = "") -> Optional[float]:
         cpu = scan.get("cpu", {}).get("name", "") if isinstance(scan.get("cpu"), dict) else scan.get("cpu_name", "")
         gpu = scan.get("gpu", {}).get("name", "") if isinstance(scan.get("gpu"), dict) else scan.get("gpu_name", "")
         ram = scan.get("ram", {}).get("total_gb", 16) if isinstance(scan.get("ram"), dict) else scan.get("ram_gb", 16)
+        ram_int = int(round(float(ram or 16)))
         pred = predict_fps(
             cpu or "",
             gpu or "",
-            ram or 16,
+            ram_int,
             "1920x1080",
             "High"
         )
@@ -219,14 +220,10 @@ class GameplaySession:
         self.ram_freed_mb: float = 0.0
 
     def add_sample(self, fps: float) -> None:
-        # Ignore paused/alt-tab freezes (< 5.0) and impossible spikes (> 1000.0)
+        # Ignore paused/alt-tab freezes (< 5.0) and impossible spikes (> 1000.0).
+        # Never invent a fake baseline from boosted samples.
         if fps and 5.0 <= fps <= 1000.0:
             self.fps_samples.append(round(float(fps), 1))
-            # If baseline was not provided upfront, compute an unboosted baseline estimate
-            # (Sentinel provides ~10-15% headroom; baseline is estimated ~88% of initial sustained gameplay)
-            if self.baseline_fps is None and len(self.fps_samples) >= 5:
-                avg_init = sum(self.fps_samples[:5]) / 5.0
-                self.baseline_fps = round(avg_init * 0.88, 1)
 
     def add_action(self, action: str, freed_mb: float = 0.0) -> None:
         if action and action not in self.actions_taken:
@@ -244,30 +241,28 @@ class GameplaySession:
         if not valid_samples and self.fps_samples:
             valid_samples = self.fps_samples
 
-        is_estimated = False
         if valid_samples:
             samples_sorted = sorted(valid_samples)
             avg_fps = round(sum(valid_samples) / len(valid_samples), 1)
             peak_fps = round(max(valid_samples), 1)
-            # 1% low is approx 1st percentile of sorted FPS samples
             idx_1pct = max(0, int(len(samples_sorted) * 0.01))
             low_1pct_fps = round(samples_sorted[idx_1pct], 1)
+            stability_ratio = min(1.0, max(0.0, (low_1pct_fps / avg_fps) if avg_fps > 0 else 0.0))
+            stability_pct = f"{round(stability_ratio * 100.0, 1)}%"
         else:
-            # Fallback when no live ETW samples could be captured (e.g. non-admin)
-            is_estimated = True
-            baseline_val = self.baseline_fps or get_hardware_predicted_fps(self.game_name) or 60.0
-            self.baseline_fps = round(baseline_val, 1)
-            avg_fps = round(self.baseline_fps * 1.12, 1)
-            peak_fps = round(avg_fps * 1.15, 1)
-            low_1pct_fps = round(avg_fps * 0.85, 1)
+            # No live FPS samples were captured — report None honestly instead of fabricating +12% gains.
+            avg_fps = None
+            peak_fps = None
+            low_1pct_fps = None
+            stability_pct = None
 
-        baseline = self.baseline_fps or round(avg_fps * 0.88, 1)
-        fps_gain = round(max(0.0, avg_fps - baseline), 1)
-        fps_gain_pct = round((fps_gain / baseline * 100.0) if baseline > 0 else 0.0, 1)
-
-        # Frametime stability score (1% low vs average ratio)
-        stability_ratio = min(1.0, max(0.5, (low_1pct_fps / avg_fps) if avg_fps > 0 else 0.85))
-        stability_pct = f"{round(stability_ratio * 100.0, 1)}%"
+        baseline = self.baseline_fps
+        if avg_fps is not None and baseline is not None and baseline > 0:
+            fps_gain = round(avg_fps - baseline, 1)
+            fps_gain_pct = round((fps_gain / baseline) * 100.0, 1)
+        else:
+            fps_gain = None
+            fps_gain_pct = None
 
         record = {
             "id": self.id,
@@ -283,10 +278,10 @@ class GameplaySession:
             "fps_gain": fps_gain,
             "fps_gain_pct": fps_gain_pct,
             "ram_freed_mb": round(self.ram_freed_mb, 1),
-            "actions_taken": self.actions_taken if self.actions_taken else ["1.0ms Timer Locked", "High-Priority CPU Slice"],
+            "actions_taken": list(self.actions_taken),
             "stability_score": stability_pct,
             "samples_count": len(valid_samples),
-            "is_estimated": is_estimated,
+            "is_estimated": False,
         }
 
         # Attach sentinel telemetry if available
@@ -323,8 +318,14 @@ class BenchmarkHistoryService:
                 return
             try:
                 with open(_HISTORY_FILE, "r", encoding="utf-8") as f:
-                    self._history = json.load(f)
+                    loaded = json.load(f)
+                self._history = loaded if isinstance(loaded, list) else []
             except Exception:
+                try:
+                    backup = _HISTORY_FILE.with_suffix(f".corrupt_{int(time.time())}")
+                    os.replace(_HISTORY_FILE, backup)
+                except Exception:
+                    pass
                 self._history = []
 
     def _save_history(self) -> None:
@@ -396,13 +397,6 @@ class BenchmarkHistoryService:
         with self._lock:
             if self._active_session is not None:
                 self._active_session.add_sample(fps)
-                write_live_fps({
-                    "fps": round(fps, 1),
-                    "game": self._active_session.game_name,
-                    "executable": self._active_session.executable,
-                    "samples_count": len(self._active_session.fps_samples),
-                    "timestamp": time.time(),
-                })
 
     def record_optimization(self, action: str, freed_mb: float = 0.0) -> None:
         """Record an optimization action taken during the active session."""
@@ -414,13 +408,15 @@ class BenchmarkHistoryService:
         """Conclude the active session and persist to storage."""
         clear_live_fps()
         with self._lock:
-            if self._active_session is None:
-                return None
-            finalized = self._active_session.finalize()
+            session = self._active_session
             self._active_session = None
+        if session is None:
+            return None
+        finalized = session.finalize()
+        with self._lock:
             self._history.insert(0, finalized)
             self._save_history()
-            return finalized
+        return finalized
 
     @property
     def is_session_active(self) -> bool:
@@ -454,17 +450,17 @@ class BenchmarkHistoryService:
                 }
 
             total_sessions = len(sessions)
-            total_gain_pct = sum(float(s.get("fps_gain_pct") or 0.0) for s in sessions)
-            total_gain_fps = sum(float(s.get("fps_gain") or 0.0) for s in sessions)
-            total_1pct_low = sum(float(s.get("low_1pct_fps") or 0.0) for s in sessions)
+            gain_pcts = [float(s["fps_gain_pct"]) for s in sessions if s.get("fps_gain_pct") is not None]
+            gain_fps_vals = [float(s["fps_gain"]) for s in sessions if s.get("fps_gain") is not None]
+            low_1pct_vals = [float(s["low_1pct_fps"]) for s in sessions if s.get("low_1pct_fps") is not None]
             total_ram_freed = sum(float(s.get("ram_freed_mb") or 0.0) for s in sessions)
             total_minutes = sum(float(s.get("duration_minutes") or 0.0) for s in sessions)
 
             return {
                 "total_sessions": total_sessions,
-                "avg_boost_pct": round(total_gain_pct / total_sessions, 1),
-                "avg_boost_fps": round(total_gain_fps / total_sessions, 1),
-                "avg_1pct_low": round(total_1pct_low / total_sessions, 1),
+                "avg_boost_pct": round(sum(gain_pcts) / len(gain_pcts), 1) if gain_pcts else 0.0,
+                "avg_boost_fps": round(sum(gain_fps_vals) / len(gain_fps_vals), 1) if gain_fps_vals else 0.0,
+                "avg_1pct_low": round(sum(low_1pct_vals) / len(low_1pct_vals), 1) if low_1pct_vals else 0.0,
                 "total_ram_freed_mb": round(total_ram_freed, 1),
                 "total_hours_played": round(total_minutes / 60.0, 1),
             }
@@ -474,37 +470,6 @@ class BenchmarkHistoryService:
         with self._lock:
             self._history = []
             self._save_history()
-
-    def create_demo_session(
-        self,
-        game_name: str = "VALORANT",
-        executable: str = "VALORANT-Win64-Shipping.exe",
-        baseline_fps: float = 142.0,
-        boost_fps: float = 171.0,
-    ) -> Dict[str, Any]:
-        """Inject a realistic gameplay record so users can see History immediately."""
-        with self._lock:
-            demo = GameplaySession(
-                game_name=game_name,
-                executable=executable,
-                baseline_fps=baseline_fps,
-            )
-            demo.start_time = datetime.now()
-            # Generate simulated FPS samples fluctuating around boost_fps
-            import random
-            for _ in range(30):
-                sample = boost_fps + random.uniform(-6.0, 8.0)
-                demo.add_sample(round(sample, 1))
-            demo.add_action("1.0ms High-Resolution Multimedia Timer", freed_mb=0)
-            demo.add_action("Process Priority Elevated to ABOVE_NORMAL", freed_mb=0)
-            demo.add_action("Standby Memory Cache Purged", freed_mb=1280.0)
-            demo.add_action("Background Bloatware Suppressed", freed_mb=340.0)
-
-            finalized = demo.finalize()
-            finalized["duration_minutes"] = round(random.uniform(22.0, 48.0), 1)
-            self._history.insert(0, finalized)
-            self._save_history()
-            return finalized
 
     def export_csv(self, filepath: str) -> bool:
         """Export session history to a CSV file."""
@@ -516,7 +481,7 @@ class BenchmarkHistoryService:
                     "id", "game_name", "executable", "start_time", "end_time",
                     "duration_minutes", "baseline_fps", "avg_fps", "peak_fps",
                     "low_1pct_fps", "fps_gain", "fps_gain_pct", "ram_freed_mb",
-                    "stability_score", "actions_taken"
+                    "stability_score", "samples_count", "actions_taken"
                 ]
                 with open(filepath, "w", newline="", encoding="utf-8") as f:
                     writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -533,10 +498,13 @@ class BenchmarkHistoryService:
 
 # ── Global Singleton Access ──────────────────────────────────────────
 _history_service_instance: Optional[BenchmarkHistoryService] = None
+_history_service_lock = threading.Lock()
 
 def get_history_service() -> BenchmarkHistoryService:
-    """Return the shared BenchmarkHistoryService instance."""
+    """Return the shared BenchmarkHistoryService instance (thread-safe)."""
     global _history_service_instance
     if _history_service_instance is None:
-        _history_service_instance = BenchmarkHistoryService()
+        with _history_service_lock:
+            if _history_service_instance is None:
+                _history_service_instance = BenchmarkHistoryService()
     return _history_service_instance

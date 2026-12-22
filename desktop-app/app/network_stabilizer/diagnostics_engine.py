@@ -181,11 +181,10 @@ class DiagnosticsEngine:
 
                 stdout, _ = proc.communicate(timeout=timeout_sec + 1.0)
 
-                # Parse RTT from ping output
-                # Matches: "time=23ms" or "time<1ms"
-                m = re.search(r"time(?:=|<)(\d+)\s*ms", stdout, re.IGNORECASE)
+                # Parse RTT from ping output: "time=23ms" or "time<1ms"
+                m = re.search(r"time([=<])(\d+)\s*ms", stdout, re.IGNORECASE)
                 if m:
-                    ms_val = max(1.0, float(m.group(1))) if "<" not in stdout else 0.5
+                    ms_val = 0.5 if m.group(1) == "<" else max(1.0, float(m.group(2)))
                     samples.append(ms_val)
                 else:
                     timeouts += 1
@@ -246,7 +245,7 @@ class DiagnosticsEngine:
             adjacent_jitter_ms = 0.0
             status = "Unreachable / Timed Out"
 
-        return {
+        res = {
             "target": host,
             "samples_count": len(samples),
             "total_probes": total_probes,
@@ -260,12 +259,14 @@ class DiagnosticsEngine:
             "status": status,
             "cancelled": bool(cancel_event and cancel_event.is_set())
         }
+        self.last_summary = res
+        return res
 
     def ping_host(self, host: str, count: int = 4, timeout_ms: int = 1000) -> Dict[str, Any]:
         """
         Bounded on-demand ping compatible with test suites and live monitor.
         """
-        res = self.ping_target_bounded(host, probe_count=count)
+        res = self.ping_target_bounded(host, probe_count=count, timeout_sec=max(0.2, timeout_ms / 1000.0))
         res["sent"] = res.get("total_probes", count)
         res["received"] = res.get("samples_count", 0)
         res["samples"] = [res.get("avg_ms", 0.0)] if res["received"] > 0 else []
@@ -367,84 +368,100 @@ class DiagnosticsEngine:
         """
         with self._lock:
             self._active_cancel_event = cancel_event
+        try:
+            def _notify(m: str):
+                if progress_callback:
+                    progress_callback(m)
 
-        def _notify(m: str):
-            if progress_callback:
-                progress_callback(m)
+            _notify("Measuring baseline idle median latency (10 probes)...")
+            idle_res = self.ping_target_bounded("1.1.1.1", probe_count=10, timeout_sec=0.8, cancel_event=cancel_event)
+            if cancel_event and cancel_event.is_set():
+                return {"cancelled": True}
 
-        _notify("Measuring baseline idle median latency (10 probes)...")
-        idle_res = self.ping_target_bounded("1.1.1.1", probe_count=10, timeout_sec=0.8, cancel_event=cancel_event)
-        if cancel_event and cancel_event.is_set():
-            return {"cancelled": True}
+            if idle_res.get("samples_count", 0) == 0:
+                return {
+                    "cancelled": False,
+                    "error": "Offline or ICMP blocked — could not measure idle latency.",
+                    "idle_median_ms": 0.0,
+                    "loaded_median_ms": 0.0,
+                    "delta_ms": 0.0,
+                    "grade": "N/A",
+                    "rating": "Unavailable",
+                }
+            idle_median = float(idle_res["median_ms"])
 
-        idle_median = idle_res.get("median_ms", 20.0)
-        if idle_median <= 0:
-            idle_median = 20.0
+            _notify(f"Idle median: {idle_median}ms. Initializing bounded traffic load (max 8s)...")
 
-        _notify(f"Idle median: {idle_median}ms. Initializing bounded traffic load (max 8s)...")
+            test_url = "https://speed.cloudflare.com/__down?bytes=10000000"
+            stop_worker = threading.Event()
 
-        # Bounded controlled download from Cloudflare CDN speed probe
-        test_url = "https://speed.cloudflare.com/__down?bytes=10000000"
-        stop_worker = threading.Event()
+            def _download_worker():
+                try:
+                    req = urllib.request.Request(test_url, headers={"User-Agent": "FPSOptimizer-Probe/1.0"})
+                    with urllib.request.urlopen(req, timeout=1.0) as resp:
+                        while not stop_worker.is_set():
+                            try:
+                                chunk = resp.read(64 * 1024)
+                                if not chunk:
+                                    break
+                            except socket.timeout:
+                                continue
+                except Exception:
+                    pass
 
-        def _download_worker():
-            import socket
-            try:
-                req = urllib.request.Request(test_url, headers={"User-Agent": "FPSOptimizer-Probe/1.0"})
-                # Use a small timeout so the read loop wakes up to check stop_worker
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    while not stop_worker.is_set():
-                        try:
-                            chunk = resp.read(64 * 1024)
-                            if not chunk:
-                                break
-                        except socket.timeout:
-                            continue
-            except Exception:
-                pass
+            load_t = threading.Thread(target=_download_worker, daemon=True)
+            load_t.start()
 
-        load_t = threading.Thread(target=_download_worker, daemon=True)
-        load_t.start()
+            if cancel_event:
+                cancel_event.wait(1.0)
+            else:
+                time.sleep(1.0)
+            if cancel_event and cancel_event.is_set():
+                stop_worker.set()
+                return {"cancelled": True}
 
-        # Brief ramp up
-        time.sleep(1.0)
-        _notify("Measuring latency under load (10 probes)...")
+            _notify("Measuring latency under load (10 probes)...")
+            loaded_res = self.ping_target_bounded("1.1.1.1", probe_count=10, timeout_sec=0.8, cancel_event=cancel_event)
+            stop_worker.set()
 
-        loaded_res = self.ping_target_bounded("1.1.1.1", probe_count=10, timeout_sec=0.8, cancel_event=cancel_event)
+            if cancel_event and cancel_event.is_set():
+                return {"cancelled": True}
 
-        # Stop download worker immediately
-        stop_worker.set()
-        with self._lock:
-            self._active_cancel_event = None
+            if loaded_res.get("samples_count", 0) == 0:
+                return {
+                    "cancelled": False,
+                    "error": "Loaded probe timed out — could not compute bufferbloat grade.",
+                    "idle_median_ms": idle_median,
+                    "loaded_median_ms": 0.0,
+                    "delta_ms": 0.0,
+                    "grade": "N/A",
+                    "rating": "Unavailable",
+                }
+            loaded_median = float(loaded_res["median_ms"])
 
-        if cancel_event and cancel_event.is_set():
-            return {"cancelled": True}
+            delta_ms = max(0.0, round(loaded_median - idle_median, 1))
 
-        loaded_median = loaded_res.get("median_ms", idle_median)
-        if loaded_median <= 0:
-            loaded_median = idle_median
+            grade_info = None
+            for g in BUFFERBLOAT_GRADES:
+                if g["min_delta"] <= delta_ms < g["max_delta"]:
+                    grade_info = g
+                    break
+            if not grade_info:
+                grade_info = BUFFERBLOAT_GRADES[-1]
 
-        delta_ms = max(0.0, round(loaded_median - idle_median, 1))
+            _notify("Bufferbloat test complete.")
 
-        # Assign grade with application-defined guidance threshold
-        grade_info = None
-        for g in BUFFERBLOAT_GRADES:
-            if g["min_delta"] <= delta_ms < g["max_delta"]:
-                grade_info = g
-                break
-        if not grade_info:
-            grade_info = BUFFERBLOAT_GRADES[-1]
-
-        _notify("Bufferbloat test complete.")
-
-        return {
-            "idle_median_ms": idle_median,
-            "loaded_median_ms": loaded_median,
-            "delta_ms": delta_ms,
-            "grade": grade_info["grade"],
-            "rating": grade_info["rating"],
-            "color": grade_info["color"],
-            "summary": grade_info["summary"],
-            "disclaimer": TERM_BUFFERBLOAT_DISCLAIMER,
-            "cancelled": False
-        }
+            return {
+                "idle_median_ms": idle_median,
+                "loaded_median_ms": loaded_median,
+                "delta_ms": delta_ms,
+                "grade": grade_info["grade"],
+                "rating": grade_info["rating"],
+                "color": grade_info["color"],
+                "summary": grade_info["summary"],
+                "disclaimer": TERM_BUFFERBLOAT_DISCLAIMER,
+                "cancelled": False
+            }
+        finally:
+            with self._lock:
+                self._active_cancel_event = None

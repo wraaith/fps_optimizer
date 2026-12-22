@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../app")))
 from ui.main_window import MainWindow
 from optimize.optimize_view import OptimizeView
-from ui.sentinel_view import SentinelView
 
 def test_telemetry_worker_continues_while_suspended():
     # Test that UI suspension doesn't block telemetry
@@ -69,7 +68,7 @@ def test_pending_after_idle_cancelled_on_destruction():
 
 def test_fps_not_stale_after_restore():
     app = MainWindow()
-    view = SentinelView(app)
+    view = OptimizeView(app)
     app.current_view = view
     
     view.refresh = MagicMock()

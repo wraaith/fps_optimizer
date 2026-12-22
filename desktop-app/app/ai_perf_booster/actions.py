@@ -1,144 +1,152 @@
 """
-AI System Performance Booster - Safe Action Executor
-Implements NON-DESTRUCTIVE optimization actions only.
-No process is ever forcibly terminated (taskkill/psutil.terminate is never called).
-Windows-specific actions use ctypes/WinAPI or ship out to helper .exe tools
-(EmptyStandbyList.exe / RAMMap) that must be present alongside this script.
+AI System Performance Booster — Safe Actions Layer
+Never kills processes. Only clears caches or adjusts background priorities safely.
 """
-import subprocess
-import platform
-import psutil
-import os
+import ctypes
+import ctypes.wintypes as wintypes
 import logging
+import os
+import subprocess
+import psutil
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("ActionExecutor")
+log = logging.getLogger("ai_perf_booster.actions")
 
-IS_WINDOWS = platform.system() == "Windows"
-EMPTY_STANDBY_TOOL = os.path.join(os.path.dirname(__file__), "EmptyStandbyList.exe")
+_EMPTY_STANDBY_EXE = os.path.join(os.path.dirname(__file__), "EmptyStandbyList.exe")
+
+
+def _get_protected_names() -> set:
+    try:
+        from sentinel.game_detection_config import SYSTEM_PROCESSES
+        return set(SYSTEM_PROCESSES) | {"python.exe", "pythonw.exe", "fps_optimizer.exe"}
+    except Exception:
+        return {"system", "system idle process", "csrss.exe", "wininit.exe", "lsass.exe",
+                "services.exe", "smss.exe", "winlogon.exe", "dwm.exe", "explorer.exe",
+                "python.exe", "pythonw.exe", "fps_optimizer.exe"}
+
 
 def clear_standby_memory():
-    """Calls native Windows NtSetSystemInformation (or EmptyStandbyList.exe fallback)
-    to release Windows standby/cached RAM. This never touches running processes."""
-    if not IS_WINDOWS:
-        log.info("Standby memory clearing is Windows-only. Skipped.")
-        return False
+    """Flush Windows standby memory via native API, with EmptyStandbyList.exe fallback."""
     try:
         from optimize.optimizer_service import clear_standby_memory as opt_clear
         res = opt_clear()
-        if res.get("success"):
-            log.info(f"Standby memory list cleared via native NtSetSystemInformation (freed {res.get('freed_mb', 0)}MB).")
+        if isinstance(res, dict) and res.get("success"):
             return True
-    except Exception:
-        pass
-    if not os.path.exists(EMPTY_STANDBY_TOOL):
-        log.warning("EmptyStandbyList.exe not found and native privilege failed.")
-        return False
-    try:
-        subprocess.run([EMPTY_STANDBY_TOOL, "workingsets"], check=True, timeout=15)
-        log.info("Standby memory list cleared via EmptyStandbyList.exe.")
-        return True
     except Exception as e:
-        log.error(f"Failed to clear standby memory: {e}")
-        return False
+        log.debug("Native standby clear failed: %s", e)
 
-def lower_background_priority(exclude_names=None, mem_threshold_mb=100):
-    """Lowers CPU priority (nice value) of background processes above a memory
-    threshold, WITHOUT ending them. Foreground/whitelisted apps are excluded."""
-    exclude_names = set(n.lower() for n in (exclude_names or []))
-    changed = []
-    for p in psutil.process_iter(['pid', 'name', 'memory_info']):
+    if os.path.isfile(_EMPTY_STANDBY_EXE):
         try:
-            name = (p.info['name'] or "").lower()
-            mem_info = p.info.get('memory_info')
-            if not mem_info:
+            subprocess.run(
+                [_EMPTY_STANDBY_EXE, "standbylist"],
+                check=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return True
+        except Exception as e:
+            log.warning("EmptyStandbyList fallback failed: %s", e)
+            return False
+    return False
+
+
+def lower_background_priority(exclude_names=None, exclude_pids=None, mem_threshold_mb=100):
+    """Safely lower priority of heavy background apps, protecting OS, anti-cheat, and self."""
+    exclude_set = _get_protected_names() | {n.lower() for n in (exclude_names or [])}
+    protected_pids = {0, 4, os.getpid()} | set(exclude_pids or [])
+    lowered = []
+
+    idle_cls = getattr(psutil, "IDLE_PRIORITY_CLASS", None)
+    below_normal = getattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS", None)
+    if below_normal is None:
+        return lowered
+
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            pid = p.info["pid"]
+            name = (p.info["name"] or "").lower()
+            mem_info = p.info["memory_info"]
+            if pid in protected_pids or pid <= 4 or name in exclude_set or mem_info is None:
                 continue
-            mem_mb = mem_info.rss / (1024**2)
-            if name in exclude_names or mem_mb < mem_threshold_mb:
+            mem_mb = mem_info.rss / (1024 * 1024)
+            if mem_mb < mem_threshold_mb:
                 continue
-            if IS_WINDOWS:
-                p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-            else:
-                p.nice(10)
-            changed.append(p.info['pid'])
-        except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
+            if idle_cls is not None and p.nice() == idle_cls:
+                continue
+            p.nice(below_normal)
+            lowered.append(p.info["name"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
-    log.info(f"Lowered priority for {len(changed)} background processes: {changed}")
-    return changed
+    return lowered
+
 
 def review_pagefile_size():
-    """Read-only advisory: recommends checking virtual memory settings.
-    Actual pagefile resize requires admin + registry/WMI edits, left as a
-    manual confirmation step for safety."""
-    log.info("Swap usage elevated. Recommend reviewing virtual memory (page file) size in "
-             "System Properties > Advanced > Performance > Virtual Memory.")
+    """Advisory only: pagefile resize requires admin restart and user confirmation."""
+    log.info("Advisory: Pagefile is under pressure; consider increasing it in Windows settings.")
     return "advisory_logged"
-
-def trim_working_sets_safe():
-    """Uses Windows SetProcessWorkingSetSize via ctypes to ask the OS to trim
-    a process's working set (moves idle pages to standby/compressed store)
-    WITHOUT terminating it. Skips system-critical PIDs."""
-    if not IS_WINDOWS:
-        return []
-    import ctypes
-    trimmed = []
-    PROCESS_QUERY_INFORMATION = 0x0400
-    PROCESS_SET_QUOTA = 0x0100
-    for p in psutil.process_iter(['pid', 'name']):
-        try:
-            if p.info['pid'] in (0, 4):
-                continue
-            handle = ctypes.windll.kernel32.OpenProcess(
-                PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, False, p.info['pid'])
-            if handle:
-                ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, -1, -1)
-                ctypes.windll.kernel32.CloseHandle(handle)
-                trimmed.append(p.info['pid'])
-        except Exception:
-            continue
-    log.info(f"Requested working-set trim for {len(trimmed)} processes (no process ended).")
-    return trimmed
 
 
 def trim_all_working_sets(exclude_pids=None):
-    """Wrapper around working set trimming accepting optional exclude_pids."""
-    if not IS_WINDOWS:
+    """Safely trim working sets of non-protected processes using typed 64-bit Win32 APIs."""
+    try:
+        from optimize.optimizer_service import trim_all_working_sets as opt_trim
+        res = opt_trim(exclude_pids=exclude_pids)
+        if isinstance(res, dict) and res.get("trimmed", 0) > 0:
+            return [f"trimmed:{res['trimmed']}"]
+    except Exception as e:
+        log.debug("Native trim_all_working_sets fallback: %s", e)
+
+    if os.name != "nt":
         return []
-    import ctypes
-    exclude = set(exclude_pids or [])
+
+    protected_names = _get_protected_names()
+    protected_pids = {0, 4, os.getpid()} | set(exclude_pids or [])
     trimmed = []
-    PROCESS_QUERY_INFORMATION = 0x0400
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+    kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     PROCESS_SET_QUOTA = 0x0100
-    for p in psutil.process_iter(['pid', 'name']):
+    PROCESS_QUERY_INFORMATION = 0x0400
+    NEG_ONE = ctypes.c_size_t(-1)
+
+    for p in psutil.process_iter(["pid", "name"]):
         try:
-            pid = p.info['pid']
-            if pid in (0, 4) or pid in exclude:
+            pid = p.info["pid"]
+            name = (p.info["name"] or "").lower()
+            if pid in protected_pids or pid <= 4 or name in protected_names:
                 continue
-            handle = ctypes.windll.kernel32.OpenProcess(
-                PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, False, pid)
-            if handle:
-                ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, -1, -1)
-                ctypes.windll.kernel32.CloseHandle(handle)
-                trimmed.append(pid)
-        except Exception:
+            handle = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, False, pid)
+            if not handle:
+                continue
+            try:
+                if kernel32.SetProcessWorkingSetSize(handle, NEG_ONE, NEG_ONE):
+                    trimmed.append(pid)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
-    log.info(f"Requested working-set trim for {len(trimmed)} processes (no process ended).")
     return trimmed
+
+
+trim_working_sets_safe = trim_all_working_sets
 
 ACTION_MAP = {
     "CLEAR_STANDBY_MEMORY": clear_standby_memory,
     "LOWER_BACKGROUND_PROCESS_PRIORITY": lower_background_priority,
     "REVIEW_PAGEFILE_SIZE": review_pagefile_size,
-    "TRIM_WORKING_SETS": trim_working_sets_safe,
     "TRIM_ALL_WORKING_SETS": trim_all_working_sets,
 }
 
-def execute(action_names):
+
+def execute(actions):
     results = {}
-    for name in action_names:
-        fn = ACTION_MAP.get(name)
+    for a in actions:
+        fn = ACTION_MAP.get(a)
         if fn:
-            results[name] = fn()
-        else:
-            results[name] = "unknown_action"
+            results[a] = fn()
     return results

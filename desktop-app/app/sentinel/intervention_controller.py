@@ -7,18 +7,24 @@ class InterventionController:
     """The sole owner for executing optimizations during an active Sentinel session."""
     
     _instance: Optional['InterventionController'] = None
-    
+
     @classmethod
     def get_instance(cls) -> 'InterventionController':
         if cls._instance is None:
-            cls._instance = InterventionController()
+            import threading
+            if not hasattr(cls, "_singleton_lock"):
+                cls._singleton_lock = threading.Lock()
+            with cls._singleton_lock:
+                if cls._instance is None:
+                    cls._instance = InterventionController()
         return cls._instance
-    
+
     def __init__(self):
         self.state_machine = StateMachine()
         self.safety = SafetyManager()
         self.mode = SentinelMode.MONITOR_ONLY
         self.active_interventions = []
+        self.token_manager = None
         
     def set_mode(self, mode: SentinelMode):
         self.mode = mode

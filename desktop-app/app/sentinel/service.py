@@ -214,8 +214,10 @@ class SentinelService:
         }
 
     def is_intervention_active(self) -> bool:
-        """Monitor-only never allows active system interventions."""
-        return False
+        """Return True only when Sentinel is actively running outside MONITOR_ONLY."""
+        if not self._is_running:
+            return False
+        return self.controller.mode != SentinelMode.MONITOR_ONLY
 
     def is_rollback_available(self) -> bool:
         try:

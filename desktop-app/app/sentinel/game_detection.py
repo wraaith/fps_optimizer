@@ -243,7 +243,12 @@ def _check_presentmon_frame_activity(pid: int) -> Optional[bool]:
                 if engine.fps is not None and engine.fps >= MIN_FRAME_ACTIVITY_FPS:
                     return True
                 # Even without computed FPS, having frame samples means activity
-                if len(engine.frame_samples) > 0:
+                sample_count = (
+                    engine._native_buf.len()
+                    if getattr(engine, "_native_buf", None) is not None
+                    else len(engine.frame_samples)
+                )
+                if sample_count > 0:
                     return True
 
             return False
