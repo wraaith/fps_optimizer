@@ -5,7 +5,6 @@ Never ends/kills any process.
 """
 import time
 import pandas as pd
-import os
 from monitor import sample_system_metrics, init_log, METRICS_FILE, FIELDS
 from ai_engine import PerformanceAI, decide_actions
 from actions import execute

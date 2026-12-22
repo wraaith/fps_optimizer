@@ -16,15 +16,14 @@ import ctypes
 import ctypes.wintypes
 import os
 import platform
-from typing import Optional
 
 import customtkinter as ctk
 
 from .font_manager import FontManager
 from .metrics_collector import MetricsCollector
 from .theme_engine import ThemeEngine, ThemePreset
-from .transparency import apply_transparency, TRANSPARENT_COLOR_KEY
-from .widget_templates import MetricRow, OverlayPanel
+from .transparency import apply_transparency
+from .widget_templates import OverlayPanel
 
 # ── DPI awareness ──────────────────────────────────────────────────────
 # NOTE: DPI awareness is set once in main.py before any Tk window.

@@ -1,4 +1,4 @@
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from .models import SentinelMode
 from .state_machine import StateMachine
 from .safety_manager import SafetyManager
@@ -53,9 +53,19 @@ class InterventionController:
                     "rollback_available": False,
                     "details": {}
                 }
-            
-        # In a full implementation, safety.is_safe_to_intervene would be called here
-        
+
+        # Evaluate safety gate when telemetry metrics are supplied
+        metrics = args.get("metrics") or {}
+        if not self.safety.is_safe_to_intervene(metrics, name_str):
+            return {
+                "status": "blocked",
+                "operation": name_str,
+                "reason": "Safety gate rejected intervention",
+                "system_changed": False,
+                "rollback_available": False,
+                "details": {}
+            }
+
         # Legacy typed interventions
         if name_str == "dns":
             from .interventions.legacy_interventions import DNSIntervention
@@ -67,13 +77,78 @@ class InterventionController:
             from .interventions.legacy_interventions import ProcessCleanupIntervention
             tm = getattr(self, "token_manager", None) or args.get("token_manager")
             return ProcessCleanupIntervention(token_manager=tm).execute(args).to_dict()
-            
-        # Mock execution for strings
+
+        # Real system optimization interventions
+        if name_str == "clear_standby_memory":
+            try:
+                from optimize.optimizer_service import clear_standby_memory as _clear_standby
+                res = _clear_standby()
+                ok = bool(res.get("success", False))
+                return {
+                    "status": "applied" if ok else "failed",
+                    "operation": name_str,
+                    "reason": None if ok else (res.get("error") or "Failed to clear standby memory"),
+                    "system_changed": ok,
+                    "rollback_available": False,
+                    "details": res,
+                }
+            except Exception as e:
+                return {
+                    "status": "failed",
+                    "operation": name_str,
+                    "reason": str(e),
+                    "system_changed": False,
+                    "rollback_available": False,
+                    "details": {},
+                }
+        elif name_str == "trim_all_working_sets":
+            try:
+                from optimize.optimizer_service import trim_all_working_sets as _trim_ws
+                res = _trim_ws(exclude_pids=args.get("exclude_pids"))
+                return {
+                    "status": "applied",
+                    "operation": name_str,
+                    "system_changed": res.get("trimmed", 0) > 0,
+                    "rollback_available": False,
+                    "details": res,
+                }
+            except Exception as e:
+                return {
+                    "status": "failed",
+                    "operation": name_str,
+                    "reason": str(e),
+                    "system_changed": False,
+                    "rollback_available": False,
+                    "details": {},
+                }
+        elif name_str == "lower_background_priority":
+            try:
+                from optimize.optimizer_service import lower_background_priority as _lower_prio
+                res = _lower_prio(exclude_pids=args.get("exclude_pids"))
+                return {
+                    "status": "applied",
+                    "operation": name_str,
+                    "system_changed": res.get("lowered", 0) > 0,
+                    "rollback_available": False,
+                    "details": res,
+                }
+            except Exception as e:
+                return {
+                    "status": "failed",
+                    "operation": name_str,
+                    "reason": str(e),
+                    "system_changed": False,
+                    "rollback_available": False,
+                    "details": {},
+                }
+
+        # Reject unknown string interventions instead of fabricating success
         if isinstance(intervention_name, str):
             return {
-                "status": "applied",
+                "status": "failed",
                 "operation": name_str,
-                "system_changed": True,
+                "reason": f"Unsupported intervention: {name_str}",
+                "system_changed": False,
                 "rollback_available": False,
                 "details": {}
             }

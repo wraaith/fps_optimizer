@@ -4,7 +4,12 @@ import ctypes.wintypes as wintypes
 import subprocess
 import functools
 import psutil
-from typing import Optional, Dict, Any
+from typing import Optional
+
+try:
+    import fps_optimizer_native as _native
+except ImportError:
+    _native = None
 
 from sentinel.game_detection_config import (
     SYSTEM_PROCESSES as _SYSTEM_PROCESSES_FROZEN,
@@ -34,10 +39,11 @@ def classify_process(name_lower: str, memory_mb: float) -> str:
 
 def get_top_memory_consumers(n: int = 15) -> list:
     """
-    Returns a list of the top N processes consuming memory.
+    Returns a list of the top N grouped apps consuming memory.
     Excludes the current python process, child processes, python runtimes,
     and critical Windows system processes.
-    Format: [{"pid": int, "name": str, "memory_mb": float}]
+    Format: [{"name": str, "pids": [int], "create_times": {int: float},
+              "memory_mb": float, "classification": str, "exe": str}]
     """
     current_pid = os.getpid()
     protected_pids = {current_pid, 0, 4}
@@ -150,6 +156,10 @@ def terminate_processes(pids: list) -> dict:
             continue
         try:
             p = psutil.Process(pid)
+            if (p.name() or "").lower() in SYSTEM_PROCESSES:
+                results["failed"] += 1
+                results["errors"].append(f"Refused to terminate protected system process PID {pid}")
+                continue
             p.terminate()
             p.wait(timeout=3)
             results["success"] += 1
@@ -268,10 +278,21 @@ def clear_standby_memory() -> dict:
     This is exactly what RAMMap's "Empty Standby List" does.
     Returns {"success": bool, "error": str|None, "freed_mb": float}.
     """
+    ram_before = get_current_available_ram_mb()
+
+    if _native is not None:
+        ok, err = _native.clear_standby_memory()
+        if not ok:
+            return {"success": False, "error": err, "freed_mb": 0}
+        ram_after = get_current_available_ram_mb()
+        return {
+            "success": True,
+            "error": None,
+            "freed_mb": max(0, ram_after - ram_before),
+        }
+
     SYSTEM_MEMORY_LIST_INFORMATION = 80
     MEMORY_PURGE_STANDBY_LIST = 4
-
-    ram_before = get_current_available_ram_mb()
 
     # Step 1: Enable the required privilege
     if not _enable_privilege("SeProfileSingleProcessPrivilege"):
@@ -315,6 +336,33 @@ def trim_all_working_sets(exclude_pids=None) -> dict:
     Crucially protects any active game PIDs in exclude_pids from being trimmed.
     Returns {"trimmed": int, "skipped": int, "freed_mb": float}.
     """
+    current_pid = os.getpid()
+    protected_pids = set(exclude_pids or [])
+    protected_pids.add(current_pid)
+
+    ram_before = get_current_available_ram_mb()
+
+    if _native is not None:
+        target_pids = []
+        skipped = 0
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                pid = proc.info["pid"]
+                name = (proc.info["name"] or "").lower()
+                if pid in protected_pids or pid <= 4 or name in SYSTEM_PROCESSES:
+                    continue
+                target_pids.append(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                skipped += 1
+        trimmed, native_skipped = _native.trim_working_sets_batch(target_pids)
+        skipped += native_skipped
+        ram_after = get_current_available_ram_mb()
+        return {
+            "trimmed": trimmed,
+            "skipped": skipped,
+            "freed_mb": max(0, ram_after - ram_before),
+        }
+
     psapi = ctypes.WinDLL("psapi", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -328,13 +376,8 @@ def trim_all_working_sets(exclude_pids=None) -> dict:
     PROCESS_QUERY_INFORMATION = 0x0400
     PROCESS_SET_QUOTA = 0x0100
 
-    current_pid = os.getpid()
-    protected_pids = set(exclude_pids or [])
-    protected_pids.add(current_pid)
-
     trimmed = 0
     skipped = 0
-    ram_before = get_current_available_ram_mb()
 
     for proc in psutil.process_iter(["pid", "name"]):
         try:
@@ -563,6 +606,8 @@ def enable_high_resolution_timer(resolution_ms: int = 1) -> bool:
     stabilizes 1% low frametimes.
     Returns True if successful.
     """
+    if _native is not None:
+        return bool(_native.time_begin_period(resolution_ms))
     try:
         winmm = ctypes.WinDLL("winmm")
         winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
@@ -576,6 +621,8 @@ def disable_high_resolution_timer(resolution_ms: int = 1) -> bool:
     """
     Restore standard OS timer resolution when optimizer/sentinel is deactivated.
     """
+    if _native is not None:
+        return bool(_native.time_end_period(resolution_ms))
     try:
         winmm = ctypes.WinDLL("winmm")
         winmm.timeEndPeriod.argtypes = [ctypes.c_uint]

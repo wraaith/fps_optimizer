@@ -4,7 +4,6 @@ import sys
 import threading
 
 import customtkinter as ctk
-import psutil
 try:
     import pywinstyles
 except ImportError:

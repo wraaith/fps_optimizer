@@ -2,6 +2,11 @@ import ctypes
 import sys
 from typing import Optional
 
+try:
+    import fps_optimizer_native as _native
+except ImportError:
+    _native = None
+
 class TimerManager:
     """
     Manages the Windows multimedia timer resolution (timeBeginPeriod).
@@ -14,7 +19,7 @@ class TimerManager:
         self.timer_request_count: int = 0
         
         self._winmm = None
-        if sys.platform == "win32":
+        if sys.platform == "win32" and _native is None:
             try:
                 self._winmm = ctypes.windll.winmm
                 self._winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
@@ -29,13 +34,17 @@ class TimerManager:
         if self.owns_timer:
             return True # Already owns a timer
 
-        if self._winmm:
-            result = self._winmm.timeBeginPeriod(resolution_ms)
-            if result == 0:
-                self.owns_timer = True
-                self.timer_period_ms = resolution_ms
-                self.timer_request_count += 1
-                return True
+        ok = False
+        if _native is not None:
+            ok = bool(_native.time_begin_period(resolution_ms))
+        elif self._winmm:
+            ok = self._winmm.timeBeginPeriod(resolution_ms) == 0
+
+        if ok:
+            self.owns_timer = True
+            self.timer_period_ms = resolution_ms
+            self.timer_request_count += 1
+            return True
         return False
 
     def end(self) -> bool:
@@ -43,12 +52,16 @@ class TimerManager:
         if not self.owns_timer or self.timer_period_ms is None:
             return True
 
-        if self._winmm:
-            result = self._winmm.timeEndPeriod(self.timer_period_ms)
-            if result == 0:
-                self.owns_timer = False
-                self.timer_period_ms = None
-                return True
+        ok = False
+        if _native is not None:
+            ok = bool(_native.time_end_period(self.timer_period_ms))
+        elif self._winmm:
+            ok = self._winmm.timeEndPeriod(self.timer_period_ms) == 0
+
+        if ok:
+            self.owns_timer = False
+            self.timer_period_ms = None
+            return True
         return False
 
     @property

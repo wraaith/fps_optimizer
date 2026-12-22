@@ -7,7 +7,6 @@ from optimize.optimizer_service import (
     get_current_available_ram_mb,
     get_top_memory_consumers,
     terminate_processes,
-    auto_optimize_system,
     clear_standby_memory,
     trim_all_working_sets,
     get_sysmain_status,
@@ -1934,13 +1933,20 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
                 pass
             fg_game = get_foreground_game_process()
             exclude_pids = [fg_game["pid"]] if fg_game else []
-            # Step 1 & 2: Route through Sentinel Service
+            # Step 1 & 2: Route through Sentinel Service and inspect actual results
             try:
                 from sentinel.service import SentinelService
-                SentinelService.get_instance().request_intervention("clear_standby_memory")
-                SentinelService.get_instance().request_intervention("trim_all_working_sets", {"exclude_pids": exclude_pids})
-                standby_result = {"success": True, "freed_mb": 0}
-                trim_result = {"trimmed": 0}
+                svc = SentinelService.get_instance()
+                sb_resp = svc.request_intervention("clear_standby_memory")
+                tr_resp = svc.request_intervention("trim_all_working_sets", {"exclude_pids": exclude_pids})
+                if sb_resp.get("status") == "applied":
+                    standby_result = sb_resp.get("details") or {"success": True, "freed_mb": 0}
+                else:
+                    standby_result = {"success": False, "error": sb_resp.get("reason") or "Standby clear failed", "freed_mb": 0}
+                if tr_resp.get("status") == "applied":
+                    trim_result = tr_resp.get("details") or {"trimmed": 0}
+                else:
+                    trim_result = {"trimmed": 0, "error": tr_resp.get("reason")}
             except ImportError:
                 standby_result = {"success": False, "error": "Sentinel Service not found"}
                 trim_result = {"trimmed": 0}

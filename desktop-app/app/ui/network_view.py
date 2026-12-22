@@ -10,29 +10,20 @@ Consolidated 6-tab interface utilizing the NetworkStabilizerFeature engine:
 6. Rollback (Targeted single-click 'Restore previous state', audit timeline, drift checker)
 """
 
-import re
 import time
-import math
 import tkinter as tk
 import threading
 import customtkinter as ctk
-from typing import Optional, Callable, Dict, Any, List
+from typing import Optional, Callable, List
 
 from ui.theme_manager import is_cyber_mode, get_theme, get_font, on_theme_changed, remove_theme_listener
 from network_stabilizer import (
     NetworkStabilizerFeature,
-    DiagnosticsEngine,
-    SnapshotManager,
-    TweaksEngine,
-    GameProfileManager,
     RouterAdvisor,
 )
 from network_stabilizer.constants import (
     DNS_PRESETS,
-    BUFFERBLOAT_GRADES,
     STUTTER_TYPES,
-    FEATURE_NAME,
-    FEATURE_VERSION,
     TERM_RESTORE_RESULT,
 )
 

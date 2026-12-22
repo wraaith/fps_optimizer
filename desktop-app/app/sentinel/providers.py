@@ -78,7 +78,7 @@ class OverlayMetricsProvider(MonitorProvider):
         self._collector = legacy_overlay.MetricsCollector()
         
     def get_metrics(self) -> Dict[str, Any]:
-        return self._collector.snapshot()
+        return self._collector.snapshot
 
 class BenchmarkProvider:
     def __init__(self):

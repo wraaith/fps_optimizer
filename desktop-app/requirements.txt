@@ -4,4 +4,4 @@ psutil>=5.9
 WMI>=1.5
 pywin32>=300
 nvidia-ml-py>=12.0
-numpy>=1.24.0
+Pillow>=10.0

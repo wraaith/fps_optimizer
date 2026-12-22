@@ -11,11 +11,10 @@ import socket
 import urllib.request
 import subprocess
 import threading
-from typing import Dict, List, Any, Optional, Callable, Tuple
+from typing import Dict, Any, Optional, Callable, Tuple
 
 from network_stabilizer.constants import (
     DEFAULT_PROBE_COUNT,
-    DETAILED_PROBE_COUNT,
     PROBE_TIMEOUT_SEC,
     REGEX_IPV4,
     REGEX_HOSTNAME,

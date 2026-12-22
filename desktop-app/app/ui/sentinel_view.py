@@ -3,11 +3,11 @@ import os
 import json
 import csv
 import time
-from typing import Optional, Dict, Any, List
+from typing import Dict, Any
 
 import customtkinter as ctk
 from .theme_manager import get_theme, is_cyber_mode, get_font
-from sentinel.models import SentinelMode, SentinelState
+from sentinel.models import SentinelState
 
 class SentinelView(SafeViewMixin, ctk.CTkFrame):
     """

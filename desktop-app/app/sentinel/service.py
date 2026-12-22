@@ -245,38 +245,62 @@ class SentinelService:
         except Exception:
             pass
 
-        # FPS
-        fps_val = pm_snapshot.get("fps")
+        # FPS (prefer numeric raw_fps; ignore formatted UI string in snapshot["fps"])
+        raw_fps = pm_snapshot.get("raw_fps")
+        legacy_fps = pm_snapshot.get("fps")
+        fps_val = raw_fps if isinstance(raw_fps, (int, float)) else (legacy_fps if isinstance(legacy_fps, (int, float)) else None)
         fps_ts = pm_snapshot.get("timestamp", 0.0)
         if fps_val is not None and fps_val > 0:
             status = "stale" if (now - fps_ts > 3.0) else "measured"
-            health["fps"] = {"value": round(fps_val, 1), "timestamp": fps_ts, "source": "PresentMon", "status": status}
+            health["fps"] = {"value": round(float(fps_val), 1), "timestamp": fps_ts, "source": "PresentMon", "status": status}
         else:
             health["fps"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
 
         # Frametimes (median/p50, p95, p99, 1% low)
         try:
-            times = []
-            if collector and hasattr(collector, "_frametimes"):
-                with collector._lock:
-                    times = [ft[1] for ft in collector._frametimes]
-            if len(times) >= 5:
-                import numpy as np
-                p50 = float(np.percentile(times, 50))
-                p95 = float(np.percentile(times, 95))
-                p99 = float(np.percentile(times, 99))
-                fps_series = [1000.0 / t for t in times if t > 0]
-                one_pct_low = float(np.percentile(fps_series, 1)) if fps_series else 0.0
-                
-                health["frame_time_p50_ms"] = {"value": round(p50, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
-                health["frame_time_p95_ms"] = {"value": round(p95, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
-                health["frame_time_p99_ms"] = {"value": round(p99, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+            telemetry = pm_snapshot.get("telemetry") if isinstance(pm_snapshot.get("telemetry"), dict) else {}
+            p50 = telemetry.get("frame_time_p50_ms")
+            p95 = telemetry.get("frame_time_p95_ms")
+            p99 = telemetry.get("frame_time_p99_ms")
+            if all(isinstance(v, (int, float)) and v > 0 for v in (p50, p95, p99)):
+                # f(ms) = 1000/ms is strictly decreasing, so 1st percentile FPS == 1000 / p99 frame time
+                one_pct_low = 1000.0 / float(p99)
+                health["frame_time_p50_ms"] = {"value": round(float(p50), 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                health["frame_time_p95_ms"] = {"value": round(float(p95), 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                health["frame_time_p99_ms"] = {"value": round(float(p99), 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
                 health["one_percent_low_fps"] = {"value": round(one_pct_low, 1), "timestamp": now, "source": "PresentMon", "status": "measured"}
             else:
-                health["frame_time_p50_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
-                health["frame_time_p95_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
-                health["frame_time_p99_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
-                health["one_percent_low_fps"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
+                times = []
+                if collector and hasattr(collector, "_frametimes"):
+                    with collector._lock:
+                        times = [ft[1] for ft in collector._frametimes]
+                if len(times) >= 5:
+                    try:
+                        import fps_optimizer_native as _native
+                        p50, p95, p99 = _native.percentiles(times, [50.0, 95.0, 99.0])
+                        fps_series = [1000.0 / t for t in times if t > 0]
+                        one_pct_low = (_native.percentiles(fps_series, [1.0])[0] or 0.0) if fps_series else 0.0
+                    except ImportError:
+                        def _pct(vals, q):
+                            s = sorted(vals)
+                            if not s:
+                                return 0.0
+                            pos = (q / 100.0) * (len(s) - 1)
+                            lo, hi = int(pos), min(int(pos) + 1, len(s) - 1)
+                            return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+                        p50, p95, p99 = _pct(times, 50.0), _pct(times, 95.0), _pct(times, 99.0)
+                        fps_series = [1000.0 / t for t in times if t > 0]
+                        one_pct_low = _pct(fps_series, 1.0) if fps_series else 0.0
+
+                    health["frame_time_p50_ms"] = {"value": round(p50, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                    health["frame_time_p95_ms"] = {"value": round(p95, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                    health["frame_time_p99_ms"] = {"value": round(p99, 2), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                    health["one_percent_low_fps"] = {"value": round(one_pct_low, 1), "timestamp": now, "source": "PresentMon", "status": "measured"}
+                else:
+                    health["frame_time_p50_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
+                    health["frame_time_p95_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
+                    health["frame_time_p99_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
+                    health["one_percent_low_fps"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
         except Exception:
             health["frame_time_p50_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}
             health["frame_time_p95_ms"] = {"value": None, "timestamp": now, "source": "PresentMon", "status": "unavailable"}

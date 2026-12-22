@@ -16,9 +16,6 @@ import os
 import threading
 import time
 import logging
-import collections
-import subprocess
-import csv
 from typing import Callable, Optional, Dict, Any
 
 # Ensure app directory is on sys.path so ai_perf_booster package is importable
@@ -28,9 +25,7 @@ if _APP_DIR not in sys.path:
 
 from optimize.optimizer_service import (
     clear_standby_memory,
-    trim_all_working_sets,
     lower_background_priority,
-    get_current_available_ram_mb,
     enable_high_resolution_timer,
     disable_high_resolution_timer,
     get_foreground_game_process,
@@ -265,16 +260,18 @@ class AIBoostService:
         ml_status = "FAIL"
         ml_detail = "Not loaded"
         try:
+            from ai_perf_booster import ai_engine
             from ai_perf_booster.ai_engine import PerformanceAI
             # Create a throwaway instance to verify class loads correctly
             test_ai = PerformanceAI(contamination=0.05)
-            ml_detail = f"Module loaded | is_fitted={test_ai.is_fitted} | engine=NumPy-ZScore"
+            engine_tag = "Rust-ZScore" if getattr(ai_engine, "_native", None) is not None else "Python-ZScore"
+            ml_detail = f"Module loaded | is_fitted={test_ai.is_fitted} | engine={engine_tag}"
             ml_status = "PASS"
         except Exception as e:
             ml_detail = f"Import error: {e}"
         checks.append({
             "id": "ml_engine",
-            "label": "ML Engine (NumPy Z-Score)",
+            "label": "Anomaly Engine (Z-Score)",
             "status": ml_status,
             "detail": ml_detail,
         })
@@ -354,7 +351,7 @@ class AIBoostService:
             from services.benchmark_logger import get_history_service
             hs = get_history_service()
             session_active = hs.is_session_active
-            total = len(hs.sessions) if hasattr(hs, "sessions") else "?"
+            total = len(hs.get_all_sessions()) if hasattr(hs, "get_all_sessions") else "?"
             history_detail = f"Session active: {session_active} | Total sessions: {total}"
             history_status = "PASS"
         except Exception as e:

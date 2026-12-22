@@ -5,7 +5,6 @@ import win32ui
 import win32api
 import win32con
 from PIL import Image
-import customtkinter as ctk
 
 import threading
 
@@ -21,19 +20,25 @@ def get_app_icon(exe_path: str, size: int = 32) -> Optional[Image.Image]:
         large, small = win32gui.ExtractIconEx(exe_path, 0)
     except Exception:
         return None
-        
+
+    screen_dc = None
+    hdc = None
+    mem_dc = None
+    hbmp = None
+    old_obj = None
     try:
         if not large:
             return None
             
         hicon = large[0]
         ico_x = win32api.GetSystemMetrics(win32con.SM_CXICON)
-        
-        hdc = win32ui.CreateDCFromHandle(win32gui.GetDC(0))
+
+        screen_dc = win32gui.GetDC(0)
+        hdc = win32ui.CreateDCFromHandle(screen_dc)
         hbmp = win32ui.CreateBitmap()
         hbmp.CreateCompatibleBitmap(hdc, ico_x, ico_x)
         mem_dc = hdc.CreateCompatibleDC()
-        mem_dc.SelectObject(hbmp)
+        old_obj = mem_dc.SelectObject(hbmp)
         
         # Use DrawIconEx to ensure alpha channel is preserved if possible
         win32gui.DrawIconEx(mem_dc.GetSafeHdc(), 0, 0, hicon, ico_x, ico_x, 0, None, win32con.DI_NORMAL)
@@ -45,13 +50,38 @@ def get_app_icon(exe_path: str, size: int = 32) -> Optional[Image.Image]:
         return None
     finally:
         # Crucial GDI cleanup to prevent resource leaks
-        if 'large' in locals() and large:
+        if mem_dc is not None:
+            if old_obj is not None:
+                try:
+                    mem_dc.SelectObject(old_obj)
+                except Exception:
+                    pass
+            try:
+                mem_dc.DeleteDC()
+            except Exception:
+                pass
+        if hbmp is not None:
+            try:
+                win32gui.DeleteObject(hbmp.GetHandle())
+            except Exception:
+                pass
+        if hdc is not None:
+            try:
+                hdc.DeleteDC()
+            except Exception:
+                pass
+        if screen_dc is not None:
+            try:
+                win32gui.ReleaseDC(0, screen_dc)
+            except Exception:
+                pass
+        if large:
             for h in large:
                 try:
                     win32gui.DestroyIcon(h)
                 except Exception:
                     pass
-        if 'small' in locals() and small:
+        if small:
             for h in small:
                 try:
                     win32gui.DestroyIcon(h)

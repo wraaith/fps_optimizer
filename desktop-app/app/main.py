@@ -3,7 +3,6 @@ import ctypes
 import ctypes.wintypes
 import os
 import subprocess
-import tkinter as tk
 import faulthandler
 import time
 
@@ -67,7 +66,7 @@ REQUIRED_PACKAGES = {
     "wmi": "WMI>=1.5",
     "win32api": "pywin32>=300",
     "pynvml": "nvidia-ml-py>=12.0",
-    "numpy": "numpy>=1.24.0",
+    "PIL": "Pillow>=10.0",
 }
 
 

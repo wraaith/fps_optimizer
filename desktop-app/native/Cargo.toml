@@ -1,0 +1,26 @@
+[package]
+name = "fps-optimizer-native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fps_optimizer_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.30.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

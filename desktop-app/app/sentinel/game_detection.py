@@ -29,7 +29,6 @@ import psutil
 from sentinel.game_detection_config import (
     NON_GAME_BLACKLIST,
     SYSTEM_PROCESSES,
-    FRAME_ACTIVITY_WINDOW_SEC,
     MIN_FRAME_ACTIVITY_FPS,
 )
 

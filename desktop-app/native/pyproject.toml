@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "fps-optimizer-native"
+version = "0.1.0"
+description = "Native Rust acceleration module for FPS Optimizer (telemetry, Windows APIs, stats)."
+requires-python = ">=3.9"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "fps_optimizer_native"

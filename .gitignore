@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 build/
 dist/
+desktop-app/native/target/
+*.pyd
+desktop-app/crash.log

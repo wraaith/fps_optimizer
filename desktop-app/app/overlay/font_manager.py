@@ -23,7 +23,7 @@ import glob
 import os
 import platform
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import customtkinter as ctk
 

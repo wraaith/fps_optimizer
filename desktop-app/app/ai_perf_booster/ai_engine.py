@@ -8,9 +8,13 @@ with zero disk I/O and zero heavy dependencies.
 Designed to consume <2MB RAM with instant (<1ms) training.
 """
 
-import os
-from typing import Dict, Any, List, Optional
-import numpy as np
+import math
+from typing import Dict, Any
+
+try:
+    import fps_optimizer_native as _native
+except ImportError:
+    _native = None
 
 FEATURES = ["cpu_percent", "mem_percent", "swap_percent", "disk_read_mb", "disk_write_mb"]
 
@@ -48,11 +52,18 @@ class PerformanceAI:
         matrix = []
         for r in rows:
             matrix.append([float(r.get(f, 0) or 0) for f in FEATURES])
-        X = np.array(matrix, dtype=np.float32)
+        # Baseline statistical moments — Rust native path with pure-Python fallback
+        if _native is not None:
+            means, stds = _native.compute_mean_std(matrix)
+        else:
+            n = len(matrix)
+            cols = len(FEATURES)
+            means = [sum(row[c] for row in matrix) / n for c in range(cols)]
+            stds = [
+                math.sqrt(sum((row[c] - means[c]) ** 2 for row in matrix) / n) + 1e-6
+                for c in range(cols)
+            ]
 
-        # Baseline statistical moments — the only thing we need
-        means = np.mean(X, axis=0)
-        stds = np.std(X, axis=0) + 1e-6
         for idx, f in enumerate(FEATURES):
             self._baseline_means[f] = float(means[idx])
             self._baseline_stds[f] = float(stds[idx])
@@ -90,15 +101,17 @@ class PerformanceAI:
                 "ewma_mem": self._ewma_mem
             }
 
-        # Pure-NumPy Z-score detection (< 0.01ms)
-        z_scores = []
-        for f in FEATURES:
-            val = float(row.get(f, 0) or 0)
-            m = self._baseline_means.get(f, val)
-            s = self._baseline_stds.get(f, 1.0)
-            z_scores.append(abs(val - m) / s)
-
-        max_z = max(z_scores) if z_scores else 0.0
+        # Z-score anomaly detection — Rust native path with pure-Python fallback
+        vals = [float(row.get(f, 0) or 0) for f in FEATURES]
+        means = [self._baseline_means.get(f, vals[i]) for i, f in enumerate(FEATURES)]
+        stds = [self._baseline_stds.get(f, 1.0) for f in FEATURES]
+        if _native is not None:
+            max_z = float(_native.max_z_score(vals, means, stds))
+        else:
+            max_z = max(
+                (abs(v - m) / s for v, m, s in zip(vals, means, stds) if s != 0.0),
+                default=0.0,
+            )
         is_anomaly = max_z > self._z_threshold
 
         return {

@@ -1,10 +1,9 @@
 import os
 import psutil
-import json
 import logging
 import subprocess
 import socket
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from sentinel.models import InterventionResult
 
 # Fallback basic imports that exist in the codebase

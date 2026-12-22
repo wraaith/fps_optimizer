@@ -23,12 +23,8 @@ hiddenimports = [
     'win32gui',
     'win32process',
     'pynvml',
-    'pandas',
-    'numpy',
-    'sklearn',
-    'sklearn.ensemble',
-    'sklearn.preprocessing',
-    'joblib',
+    'PIL',
+    'fps_optimizer_native',
 ]
 hiddenimports += collect_submodules('customtkinter')
 

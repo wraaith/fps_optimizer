@@ -19,6 +19,7 @@ The latest values are available through ``snapshot`` or ``get_metrics()``.
 import atexit
 import collections
 import csv
+import math
 import os
 import subprocess
 import threading
@@ -28,9 +29,24 @@ from typing import Any, Dict, Optional
 import psutil
 from dataclasses import dataclass
 from enum import Enum
-import numpy as np
+
+try:
+    import fps_optimizer_native as _native
+except ImportError:
+    _native = None
+
+USING_NATIVE_TELEMETRY = _native is not None
 
 from .gpu_monitor import GPUBackend, create_gpu_backend
+
+def _py_percentile(sorted_vals, q: float) -> float:
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = (q / 100.0) * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
 
 class TelemetryState(Enum):
     WAITING_FOR_GAME = "No supported game detected"
@@ -57,18 +73,33 @@ class GameProcessIdentity:
     session_id: str
 
 class FrameTelemetryEngine:
-    def __init__(self, config: TelemetryConfig = None):
+    def __init__(self, config: TelemetryConfig = None, identity_check_interval: float = 0.0):
         self.lock = threading.Lock()
         self.config = config or TelemetryConfig()
+        self.identity_check_interval = max(0.0, float(identity_check_interval))
+        self._last_identity_check = 0.0
         self.identity: Optional[GameProcessIdentity] = None
+        self._native_buf = (
+            _native.FrameBuffer(
+                window_seconds=self.config.FPS_WINDOW_SECONDS,
+                min_valid_frames=self.config.MIN_VALID_FRAMES,
+                min_elapsed_seconds=self.config.MIN_ELAPSED_SECONDS,
+                max_samples=600,
+            )
+            if _native is not None
+            else None
+        )
         self.reset()
         
     def reset(self):
         with self.lock:
             self.identity = None
+            self._last_identity_check = 0.0
             
-            # Use a deque to store (present_start, ms_between)
+            # Use a deque to store (present_start, ms_between) in Python fallback mode
             self.frame_samples = collections.deque(maxlen=600)
+            if self._native_buf is not None:
+                self._native_buf.reset()
             self.last_present_start = 0.0
             
             self.state = TelemetryState.WAITING_FOR_GAME
@@ -80,7 +111,13 @@ class FrameTelemetryEngine:
     def _is_valid_identity(self, pid: int) -> bool:
         if self.identity is None or self.identity.pid != pid:
             return False
-            
+
+        if self.identity_check_interval > 0.0:
+            now_mono = time.monotonic()
+            if self._last_identity_check > 0.0 and (now_mono - self._last_identity_check) < self.identity_check_interval:
+                return True
+            self._last_identity_check = now_mono
+
         # Verify the process is still alive and the start time hasn't changed (PID reuse)
         try:
             p = psutil.Process(pid)
@@ -110,7 +147,10 @@ class FrameTelemetryEngine:
                     process_start_time=create_time,
                     session_id=f"sess_{int(time.time())}_{pid}"
                 )
+                self._last_identity_check = 0.0
                 self.frame_samples.clear()
+                if self._native_buf is not None:
+                    self._native_buf.reset()
                 self.last_present_start = 0.0
                 self.fps = None
                 self.p50 = self.p95 = self.p99 = None
@@ -119,7 +159,10 @@ class FrameTelemetryEngine:
     def mark_game_exit(self):
         with self.lock:
             self.identity = None
+            self._last_identity_check = 0.0
             self.frame_samples.clear()
+            if self._native_buf is not None:
+                self._native_buf.reset()
             self.fps = None
             self.p50 = self.p95 = self.p99 = None
             self.state = TelemetryState.WAITING_FOR_GAME
@@ -127,6 +170,8 @@ class FrameTelemetryEngine:
     def mark_error(self):
         with self.lock:
             self.frame_samples.clear()
+            if self._native_buf is not None:
+                self._native_buf.reset()
             self.fps = None
             self.p50 = self.p95 = self.p99 = None
             self.state = TelemetryState.ERROR
@@ -135,11 +180,25 @@ class FrameTelemetryEngine:
         with self.lock:
             if not self._is_valid_identity(pid):
                 return # Discard: Not the target process, dead process, or PID reused
-                
-            if ms_between is None or np.isnan(ms_between) or np.isinf(ms_between) or ms_between <= 0:
+
+            if ms_between is None or present_start is None:
+                return
+
+            if self._native_buf is not None:
+                accepted, discontinuity = self._native_buf.push_frame(float(ms_between), float(present_start))
+                if not accepted:
+                    return
+                if discontinuity:
+                    self.fps = None
+                    self.p50 = self.p95 = self.p99 = None
+                    self.state = TelemetryState.COLLECTING_FRAMES
+                self.last_present_start = float(present_start)
+                return
+
+            if not math.isfinite(ms_between) or ms_between <= 0:
                 return # Discard: Invalid duration
                 
-            if present_start is None or np.isnan(present_start) or np.isinf(present_start):
+            if not math.isfinite(present_start):
                 return # Discard: Invalid timestamp
                 
             if present_start <= self.last_present_start:
@@ -194,6 +253,7 @@ class FrameTelemetryEngine:
             if current_wall_time is None:
                 current_wall_time = time.time()
                 
+            sample_count = self._native_buf.len() if self._native_buf is not None else len(self.frame_samples)
             if self.identity is None:
                 self.state = TelemetryState.WAITING_FOR_GAME
                 self.fps = None
@@ -204,15 +264,27 @@ class FrameTelemetryEngine:
                 self.state = TelemetryState.STALE
                 self.fps = None
                 self.p50 = self.p95 = self.p99 = None
-            elif len(self.frame_samples) == 0:
+            elif sample_count == 0:
                 if self.state not in (TelemetryState.ATTACHING, TelemetryState.ERROR):
                     self.state = TelemetryState.COLLECTING_FRAMES
                 self.fps = None
                 self.p50 = self.p95 = self.p99 = None
-            elif len(self.frame_samples) < self.config.MIN_VALID_FRAMES:
+            elif sample_count < self.config.MIN_VALID_FRAMES:
                 self.state = TelemetryState.COLLECTING_FRAMES
                 self.fps = None
                 self.p50 = self.p95 = self.p99 = None
+            elif self._native_buf is not None:
+                ready, fps, p50, p95, p99 = self._native_buf.compute_metrics()
+                if not ready:
+                    self.state = TelemetryState.COLLECTING_FRAMES
+                    self.fps = None
+                    self.p50 = self.p95 = self.p99 = None
+                else:
+                    self.fps = fps
+                    self.p50 = p50
+                    self.p95 = p95
+                    self.p99 = p99
+                    self.state = TelemetryState.FPS_READY
             else:
                 latest_ts = self.frame_samples[-1][0]
                 first_ts = self.frame_samples[0][0]
@@ -223,11 +295,11 @@ class FrameTelemetryEngine:
                     self.fps = None
                 else:
                     self.fps = round(len(self.frame_samples) / elapsed, 1)
-                    ms_values = [s[1] for s in self.frame_samples]
+                    ms_values = sorted(s[1] for s in self.frame_samples)
                     try:
-                        self.p50 = round(float(np.percentile(ms_values, 50)), 2)
-                        self.p95 = round(float(np.percentile(ms_values, 95)), 2)
-                        self.p99 = round(float(np.percentile(ms_values, 99)), 2)
+                        self.p50 = round(_py_percentile(ms_values, 50.0), 2)
+                        self.p95 = round(_py_percentile(ms_values, 95.0), 2)
+                        self.p99 = round(_py_percentile(ms_values, 99.0), 2)
                     except Exception:
                         self.p50 = self.p95 = self.p99 = None
                     self.state = TelemetryState.FPS_READY
@@ -252,7 +324,7 @@ class FrameTelemetryEngine:
                 "frame_source": "PresentMon" if pid else None,
                 "frame_source_status": self.state.name.lower(),
                 "fps_state": self.state.name,
-                "valid_frame_samples": len(self.frame_samples),
+                "valid_frame_samples": sample_count,
                 "fps": self.fps,
                 "frame_time_p50_ms": self.p50,
                 "frame_time_p95_ms": self.p95,
@@ -497,7 +569,7 @@ class MetricsCollector:
         self._current_cpu_w: Optional[float] = None
         self._current_gpu_w: Optional[float] = None
 
-        self._telemetry_engine = FrameTelemetryEngine()
+        self._telemetry_engine = FrameTelemetryEngine(identity_check_interval=0.25)
         self._last_processed_wall_time = 0.0
         
         self._presentmon_started = False
@@ -709,7 +781,71 @@ class MetricsCollector:
         if process is None or process.stdout is None:
             return
 
+        def _handle_row(application, pid, ms_between, present_start, cpu_power, gpu_power):
+            if not self._is_target_application(application or "") or pid is None:
+                return
+
+            # Bind telemetry engine to this process
+            current_state = self._telemetry_engine.get_state()
+            if current_state["pid"] != pid:
+                self._telemetry_engine.set_target_game(
+                    game_id=self._target_process or application or "Game",
+                    executable=application or "Unknown.exe",
+                    pid=pid
+                )
+
+            if ms_between is not None and present_start is not None:
+                self._telemetry_engine.process_frame(
+                    pid=pid,
+                    executable=application,
+                    ms_between=ms_between,
+                    present_start=present_start
+                )
+                now = time.time()
+                self._last_processed_wall_time = now
+
+                state = self._telemetry_engine.get_state(
+                    current_wall_time=now,
+                    last_processed_wall_time=self._last_processed_wall_time,
+                )
+                if state["fps_confidence"] == "measured":
+                    try:
+                        from services.benchmark_logger import get_history_service, write_live_fps
+                        hs = get_history_service()
+                        if hs.is_session_active and hs.is_sentinel_running():
+                            hs.record_fps_sample(state["fps"])
+                        write_live_fps(state)
+                    except Exception:
+                        pass
+            else:
+                self._telemetry_engine.mark_error()
+
+            if cpu_power is not None:
+                with self._lock:
+                    self._current_cpu_w = round(cpu_power, 1)
+
+            if gpu_power is not None:
+                with self._lock:
+                    self._current_gpu_w = round(gpu_power, 1)
+
         try:
+            # Fast zero-dict Rust CSV parser path
+            if _native is not None:
+                header_map = None
+                for raw_line in process.stdout:
+                    if self._pm_stop_event.is_set():
+                        break
+                    if header_map is None:
+                        header_map = _native.PresentMonHeaderMap.from_line(raw_line)
+                        continue
+                    parsed = header_map.parse_row(raw_line)
+                    if parsed is None:
+                        continue
+                    app, pid, ms_between, present_start, cpu_power, gpu_power = parsed
+                    _handle_row(app, pid, ms_between, present_start, cpu_power, gpu_power)
+                return
+
+            # Pure-Python CSV fallback
             csv_reader = csv.reader(
                 line for line in process.stdout
                 if line.strip() and not line.lstrip().startswith("//")
@@ -738,78 +874,23 @@ class MetricsCollector:
                 norm_row = {_normalise_header(k): v.strip() for k, v in row.items() if k is not None}
                 application = _find_column(norm_row, "Application", "ApplicationName", "ProcessName")
                 pid_str = _find_column(norm_row, "ProcessId", "ProcessID")
-                
-                if not self._is_target_application(application or ""):
-                    continue
-                    
+
                 pid = None
                 try:
                     pid = int(pid_str) if pid_str else None
                 except ValueError:
                     pass
 
-                if pid is None:
-                    continue
-                    
-                # Bind telemetry engine to this process
-                current_state = self._telemetry_engine.get_state()
-                if current_state["pid"] != pid:
-                    self._telemetry_engine.set_target_game(
-                        game_id=self._target_process or application or "Game",
-                        executable=application or "Unknown.exe",
-                        pid=pid
-                    )
-
                 ms_between_str = _find_column(norm_row, "MsBetweenPresents", "MsBetweenPresent")
                 present_start_str = _find_column(norm_row, "PresentStartTime", "PresentStart", "TimeInSeconds")
-                ms_until_render_complete_str = _find_column(norm_row, "MsUntilRenderComplete")
-                ms_until_displayed_str = _find_column(norm_row, "MsUntilDisplayed")
-                
-                # Check for completely missing required fields
-                if not ms_between_str or not present_start_str:
-                    self._telemetry_engine.mark_error()
-                    continue
-                
-                ms_between = _parse_float(ms_between_str)
-                present_start = _parse_float(present_start_str)
+                ms_between = _parse_float(ms_between_str) if ms_between_str else None
+                present_start = _parse_float(present_start_str) if present_start_str else None
+                cpu_power = _parse_float(_find_column(norm_row, "CpuPowerW", "CPU Power (W)", "CpuPower", "CPU Power"))
+                gpu_power = _parse_float(_find_column(norm_row, "GpuPowerW", "GPU Power (W)", "GpuPower", "GPU Power"))
 
-                # Ensure values aren't parsed to null/malformed.
-                if ms_between is not None and present_start is not None:
-                    self._telemetry_engine.process_frame(
-                        pid=pid,
-                        executable=application,
-                        ms_between=ms_between,
-                        present_start=present_start
-                    )
-                    self._last_processed_wall_time = time.time()
-                    
-                    state = self._telemetry_engine.get_state(current_wall_time=time.time(), last_processed_wall_time=self._last_processed_wall_time)
-                    if state["fps_confidence"] == "measured":
-                        try:
-                            from services.benchmark_logger import get_history_service, write_live_fps
-                            hs = get_history_service()
-                            if hs.is_session_active and hs.is_sentinel_running():
-                                hs.record_fps_sample(state["fps"])
-                            low_1pct = round(state["fps"] * 0.85, 1) # simple fallback
-                            write_live_fps(state)
-                        except Exception:
-                            pass
-                else:
-                    self._telemetry_engine.mark_error()
+                _handle_row(application, pid, ms_between, present_start, cpu_power, gpu_power)
 
-                cpu_power = _find_column(norm_row, "CpuPowerW", "CPU Power (W)", "CpuPower", "CPU Power")
-                parsed_cpu_power = _parse_float(cpu_power)
-                if parsed_cpu_power is not None:
-                    with self._lock:
-                        self._current_cpu_w = round(parsed_cpu_power, 1)
-
-                gpu_power = _find_column(norm_row, "GpuPowerW", "GPU Power (W)", "GpuPower", "GPU Power")
-                parsed_gpu_power = _parse_float(gpu_power)
-                if parsed_gpu_power is not None:
-                    with self._lock:
-                        self._current_gpu_w = round(parsed_gpu_power, 1)
-
-        except Exception as error:
+        except Exception:
             pass
 
     def _loop(self) -> None:

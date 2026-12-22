@@ -4,19 +4,17 @@ Enforces conservative safe optimizations, segregated experimental tweaks,
 the 6-step pre-apply protocol, and strict verification.
 """
 
-import sys
+import os
 import winreg
 import subprocess
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, Any, Optional
 
 from network_stabilizer.constants import (
     REG_MULTIMEDIA_PROFILE,
     REG_TCPIP_INTERFACES,
     REG_GAME_CONFIG_STORE,
-    REG_GAME_DVR_USER,
     POWER_SCHEME_HIGH,
     POWER_SCHEME_ULTIMATE,
-    POWER_SCHEME_BALANCED,
     REGEX_POWER_GUID,
     DNS_MODE_AUTO,
     DNS_MODE_MANUAL,
@@ -146,22 +144,32 @@ class TweaksEngine:
             return {"success": False, "error": str(e)}
 
     def capture_dns_settings(self, adapter_name: Optional[str] = None) -> Dict[str, Any]:
-        """Capture DNS mode (auto vs manual) and server list for an adapter."""
+        """Capture DNS mode (auto vs manual) and server list for an adapter safely."""
         adp = adapter_name or self.get_active_adapter_name()
         if not adp:
             return {"success": False, "error": "No active adapter found."}
 
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            env = os.environ.copy()
+            env["FPSOPT_ADP"] = adp
             ps_cmd = (
-                f"$a = '{adp}'; "
-                "$ipconf = Get-DnsClient -InterfaceAlias $a -ErrorAction SilentlyContinue; "
-                "$isDhcp = $true; "
-                "if ($ipconf -and $ipconf.ServerAddresses -and $ipconf.ServerAddresses.Count -gt 0) { $isDhcp = $false }; "
-                "$addrs = (Get-DnsClientServerAddress -InterfaceAlias $a -AddressFamily IPv4).ServerAddresses; "
-                "[PSCustomObject]@{ Mode = $(if($isDhcp){'auto'}else{'manual'}); Addresses = ($addrs -join ',') } | ConvertTo-Json -Compress"
+                "$a = $env:FPSOPT_ADP; "
+                "$na = Get-NetAdapter -Name $a -ErrorAction SilentlyContinue; "
+                "$ns = ''; "
+                "if ($na -and $na.InterfaceGuid) { "
+                "  $p = Get-ItemProperty -Path (\"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\\" + $na.InterfaceGuid) -ErrorAction SilentlyContinue; "
+                "  if ($p -and $p.NameServer) { $ns = [string]$p.NameServer } "
+                "}; "
+                "$isManual = -not [string]::IsNullOrWhiteSpace($ns); "
+                "$addrs = (Get-DnsClientServerAddress -InterfaceAlias $a -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses; "
+                "[PSCustomObject]@{ Mode = $(if($isManual){'manual'}else{'auto'}); Addresses = ($addrs -join ',') } | ConvertTo-Json -Compress"
             )
-            proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=6, creationflags=no_window)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=6,
+                creationflags=no_window, env=env,
+            )
             if proc.returncode == 0 and proc.stdout.strip():
                 import json
                 parsed = json.loads(proc.stdout.strip())
@@ -406,53 +414,72 @@ class TweaksEngine:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    def _get_adapter_guid(self, adapter_name: str) -> Optional[str]:
+        """Return the Windows InterfaceGuid for the named adapter, passed safely via env."""
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            env = os.environ.copy()
+            env["FPSOPT_ADP"] = adapter_name
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-NetAdapter -Name $env:FPSOPT_ADP -ErrorAction SilentlyContinue).InterfaceGuid"],
+                capture_output=True, text=True, timeout=6,
+                creationflags=no_window, env=env,
+            )
+            guid = proc.stdout.strip()
+            if guid.startswith("{") and guid.endswith("}"):
+                return guid
+        except Exception:
+            pass
+        return None
+
     def apply_experimental_nagle_disable(self) -> Dict[str, Any]:
         """
-        Experimental: Disables Nagle's algorithm (TCPNoDelay=1, TcpAckFrequency=1) on active NIC.
-        Disabled by default.
+        Experimental: Disables Nagle's algorithm (TCPNoDelay=1, TcpAckFrequency=1) on the active NIC only.
+        Captures exact prior registry state per value for lossless rollback.
         """
         self._ensure_baseline()
         adp = self.get_active_adapter_name()
         if not adp:
             return {"success": False, "error": "Active adapter not found."}
 
-        modified_count = 0
+        guid = self._get_adapter_guid(adp)
+        if not guid:
+            return {"success": False, "error": f"Could not resolve interface GUID for '{adp}'."}
+
+        sub_path = f"{REG_TCPIP_INTERFACES}\\{guid}"
         try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_TCPIP_INTERFACES, 0, winreg.KEY_READ) as if_key:
-                num_subkeys = winreg.QueryInfoKey(if_key)[0]
-                for i in range(num_subkeys):
-                    sub_name = winreg.EnumKey(if_key, i)
-                    sub_path = f"{REG_TCPIP_INTERFACES}\\{sub_name}"
+            old_state: Dict[str, Any] = {"interface_guid": guid}
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                for val_name in ("TcpAckFrequency", "TCPNoDelay"):
                     try:
-                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
-                            has_ip = False
-                            for val_name in ("IPAddress", "DhcpIPAddress"):
-                                try:
-                                    val, _ = winreg.QueryValueEx(k, val_name)
-                                    if val and val != "0.0.0.0":
-                                        has_ip = True
-                                        break
-                                except Exception:
-                                    pass
-                            if has_ip:
-                                winreg.SetValueEx(k, "TcpAckFrequency", 0, winreg.REG_DWORD, 1)
-                                winreg.SetValueEx(k, "TCPNoDelay", 0, winreg.REG_DWORD, 1)
-                                modified_count += 1
-                    except Exception:
-                        pass
+                        val, _ = winreg.QueryValueEx(k, val_name)
+                        old_state[val_name] = int(val)
+                        old_state[f"{val_name}_existed"] = True
+                    except OSError:
+                        old_state[val_name] = None
+                        old_state[f"{val_name}_existed"] = False
+
+                winreg.SetValueEx(k, "TcpAckFrequency", 0, winreg.REG_DWORD, 1)
+                winreg.SetValueEx(k, "TCPNoDelay", 0, winreg.REG_DWORD, 1)
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ) as k:
+                v1, _ = winreg.QueryValueEx(k, "TcpAckFrequency")
+                v2, _ = winreg.QueryValueEx(k, "TCPNoDelay")
+                verified = (v1 == 1 and v2 == 1)
 
             cid = self.snapshot_mgr.log_change(
                 category="registry_tcp",
                 setting_name="[Experimental] TCPNoDelay & TcpAckFrequency",
                 target=adp,
-                old_value="Default (Bundled packets)",
+                old_value=old_state,
                 old_mode="manual",
-                new_value="Optimized (TCPNoDelay=1, AckFreq=1)",
+                new_value={"interface_guid": guid, "TCPNoDelay": 1, "TcpAckFrequency": 1},
                 reboot_required=True,
-                status=STATUS_VERIFIED if modified_count > 0 else STATUS_APPLIED,
-                verification_status="verified" if modified_count > 0 else "unverified"
+                status=STATUS_VERIFIED if verified else STATUS_APPLIED,
+                verification_status="verified" if verified else "unverified"
             )
-            return {"success": modified_count > 0, "change_id": cid, "reboot_required": True}
+            return {"success": verified, "change_id": cid, "reboot_required": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
@@ -468,11 +495,17 @@ class TweaksEngine:
 
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            env = os.environ.copy()
+            env["FPSOPT_ADP"] = adp
             ps_cmd = (
-                f"Get-NetAdapter -Name '{adp}' | "
+                "Get-NetAdapter -Name $env:FPSOPT_ADP | "
                 "Set-NetAdapterPowerManagement -WakeOnMagicPacket Disabled -WakeOnPattern Disabled -ErrorAction SilentlyContinue"
             )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=10, creationflags=no_window)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=10,
+                creationflags=no_window, env=env,
+            )
 
             cid = self.snapshot_mgr.log_change(
                 category="adapter_power",

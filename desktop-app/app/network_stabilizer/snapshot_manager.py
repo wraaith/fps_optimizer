@@ -16,16 +16,12 @@ from typing import Dict, List, Any, Optional
 
 from network_stabilizer.constants import (
     STATE_FILE_PATH,
-    SCHEMA_VERSION,
     REG_MULTIMEDIA_PROFILE,
     REG_TCPIP_INTERFACES,
     REG_GAME_CONFIG_STORE,
-    REG_GAME_DVR_USER,
     POWER_SCHEME_BALANCED,
     REGEX_POWER_GUID,
     DNS_MODE_AUTO,
-    DNS_MODE_MANUAL,
-    STATUS_PROPOSED,
     STATUS_APPLIED,
     STATUS_VERIFIED,
     STATUS_REVERTED,
@@ -42,6 +38,8 @@ class SnapshotManager:
     """
     def __init__(self, state_file_path: Optional[str] = None):
         self.state_file = state_file_path or STATE_FILE_PATH
+        self.in_safe_mode = False
+        self.recovery_path: Optional[str] = None
         self._ensure_state_file()
 
     def _get_empty_schema(self) -> Dict[str, Any]:
@@ -432,10 +430,12 @@ class SnapshotManager:
                             return res
                     res["details"] = f"DNS restored to {', '.join(str(v) for v in old_val)} on {target}"
 
-                # Post-reversion verification
+                # Post-reversion verification (pass adapter alias safely via env)
+                env = os.environ.copy()
+                env["FPSOPT_ADP"] = target
                 v_proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", f"(Get-DnsClientServerAddress -InterfaceAlias '{target}' -AddressFamily IPv4).ServerAddresses -join ','"],
-                    capture_output=True, text=True, timeout=6, creationflags=no_window
+                    ["powershell", "-NoProfile", "-Command", "(Get-DnsClientServerAddress -InterfaceAlias $env:FPSOPT_ADP -AddressFamily IPv4).ServerAddresses -join ','"],
+                    capture_output=True, text=True, timeout=6, creationflags=no_window, env=env
                 )
                 if v_proc.returncode != 0:
                     res["reason"] = f"Post-restore DNS query failed for {target}: {v_proc.stderr.strip()}"
@@ -532,11 +532,13 @@ class SnapshotManager:
                 self.update_change_status(cid, STATUS_REVERTED, "verified", reason=res["details"])
 
             elif cat == "adapter_power":
+                env = os.environ.copy()
+                env["FPSOPT_ADP"] = target
                 ps_rev = (
-                    f"Get-NetAdapter -Name '{target}' -ErrorAction SilentlyContinue | "
+                    "Get-NetAdapter -Name $env:FPSOPT_ADP -ErrorAction SilentlyContinue | "
                     "Set-NetAdapterPowerManagement -WakeOnMagicPacket Enabled -WakeOnPattern Enabled -ErrorAction SilentlyContinue"
                 )
-                p_adp = subprocess.run(["powershell", "-NoProfile", "-Command", ps_rev], capture_output=True, text=True, timeout=8, creationflags=no_window)
+                p_adp = subprocess.run(["powershell", "-NoProfile", "-Command", ps_rev], capture_output=True, text=True, timeout=8, creationflags=no_window, env=env)
                 if p_adp.returncode != 0:
                     res["reason"] = f"Power management restore command failed: {p_adp.stderr.strip()}"
                     self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "failed", reason=res["reason"])
@@ -630,60 +632,70 @@ class SnapshotManager:
 
                 # 2. TCP Interfaces (Nagle: TcpAckFrequency & TCPNoDelay)
                 if "TCPNoDelay" in setting or "Nagle" in setting or "TCPNoDelay" in change.get("setting_name", ""):
-                    existed = False
-                    if isinstance(old_val, dict):
-                        existed = old_val.get("existed", False)
+                    if isinstance(old_val, dict) and old_val.get("interface_guid"):
+                        target_paths = [f"{REG_TCPIP_INTERFACES}\\{old_val['interface_guid']}"]
+                        per_val_state = {
+                            val_name: (old_val.get(val_name), bool(old_val.get(f"{val_name}_existed", False)))
+                            for val_name in ("TcpAckFrequency", "TCPNoDelay")
+                        }
+                    else:
+                        existed = old_val.get("existed", False) if isinstance(old_val, dict) else False
+                        per_val_state = {
+                            "TcpAckFrequency": (None, existed),
+                            "TCPNoDelay": (None, existed),
+                        }
+                        target_paths = []
+                        try:
+                            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_TCPIP_INTERFACES, 0, winreg.KEY_READ) as if_key:
+                                for i in range(winreg.QueryInfoKey(if_key)[0]):
+                                    target_paths.append(f"{REG_TCPIP_INTERFACES}\\{winreg.EnumKey(if_key, i)}")
+                        except Exception as e:
+                            res["reason"] = f"Failed accessing TCP interfaces: {e}"
+                            self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "failed", reason=res["reason"])
+                            return res
+
                     try:
-                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_TCPIP_INTERFACES, 0, winreg.KEY_READ) as if_key:
-                            num_subkeys = winreg.QueryInfoKey(if_key)[0]
-                            for i in range(num_subkeys):
-                                sub_name = winreg.EnumKey(if_key, i)
-                                sub_path = f"{REG_TCPIP_INTERFACES}\\{sub_name}"
-                                try:
-                                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
-                                        if not existed:
+                        for sub_path in target_paths:
+                            try:
+                                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                                    for val_name, (prev_v, prev_existed) in per_val_state.items():
+                                        if prev_existed and prev_v is not None:
+                                            winreg.SetValueEx(k, val_name, 0, winreg.REG_DWORD, int(prev_v))
+                                        elif not prev_existed:
                                             try:
-                                                winreg.DeleteValue(k, "TcpAckFrequency")
+                                                winreg.DeleteValue(k, val_name)
                                             except OSError:
                                                 pass
-                                            try:
-                                                winreg.DeleteValue(k, "TCPNoDelay")
-                                            except OSError:
-                                                pass
-                                except Exception:
-                                    pass
+                            except Exception:
+                                pass
                     except Exception as e:
                         res["reason"] = f"Failed accessing TCP interfaces: {e}"
                         self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "failed", reason=res["reason"])
                         return res
 
-                    if not existed:
-                        actions.append("TCPNoDelay and TcpAckFrequency deleted because they did not previously exist")
-                    else:
-                        actions.append("TCPNoDelay and TcpAckFrequency restored")
+                    actions.append("TCPNoDelay and TcpAckFrequency restored to prior state")
 
                     # Post-restore verification
-                    try:
-                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_TCPIP_INTERFACES, 0, winreg.KEY_READ) as if_key:
-                            num_subkeys = winreg.QueryInfoKey(if_key)[0]
-                            for i in range(num_subkeys):
-                                sub_name = winreg.EnumKey(if_key, i)
-                                sub_path = f"{REG_TCPIP_INTERFACES}\\{sub_name}"
-                                try:
-                                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ) as k:
-                                        if not existed:
-                                            for chk_v in ("TcpAckFrequency", "TCPNoDelay"):
-                                                try:
-                                                    winreg.QueryValueEx(k, chk_v)
-                                                    res["reason"] = f"Post-restore verification failed: {chk_v} still exists in {sub_name}"
-                                                    self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "verification_failed", reason=res["reason"])
-                                                    return res
-                                                except OSError:
-                                                    pass
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
+                    for sub_path in target_paths:
+                        try:
+                            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_path, 0, winreg.KEY_READ) as k:
+                                for val_name, (prev_v, prev_existed) in per_val_state.items():
+                                    if prev_existed and prev_v is not None:
+                                        read_v, _ = winreg.QueryValueEx(k, val_name)
+                                        if int(read_v) != int(prev_v):
+                                            res["reason"] = f"Post-restore verification failed: {val_name} expected {prev_v}, got {read_v}"
+                                            self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "verification_failed", reason=res["reason"])
+                                            return res
+                                    elif not prev_existed:
+                                        try:
+                                            winreg.QueryValueEx(k, val_name)
+                                            res["reason"] = f"Post-restore verification failed: {val_name} still exists in {sub_path}"
+                                            self.update_change_status(cid, STATUS_ROLLBACK_FAILED, "verification_failed", reason=res["reason"])
+                                            return res
+                                        except OSError:
+                                            pass
+                        except Exception:
+                            pass
 
                 res["details"] = "; ".join(actions) if actions else "Registry settings reverted"
                 res["success"] = True

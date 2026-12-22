@@ -9,8 +9,7 @@ and memory optimization metrics. Supports Cyber Mode & Performance Mode.
 """
 
 
-import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 import tkinter.messagebox as mb
 from tkinter import filedialog
 
