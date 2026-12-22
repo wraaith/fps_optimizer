@@ -161,6 +161,7 @@ class AIBoostService:
         self._fps_tracker: Optional[GameFpsTracker] = None
         self._last_game_fps: Optional[float] = None
         self._last_game_1pct: Optional[float] = None
+        self._manual_game_exe: Optional[str] = None
 
     # ── Public API ───────────────────────────────────────────────
 
@@ -198,7 +199,32 @@ class AIBoostService:
             "timer_locked": self._timer_locked,
             "game_fps": self._last_game_fps,
             "game_1pct_low": self._last_game_1pct,
+            "manual_game_exe": self._manual_game_exe,
         }
+
+    def set_manual_game(self, exe_path: str):
+        self._manual_game_exe = exe_path
+
+    def clear_manual_game(self):
+        self._manual_game_exe = None
+
+    def _get_manual_game_process(self) -> Optional[Dict[str, Any]]:
+        if not self._manual_game_exe:
+            return None
+        target_name = os.path.basename(self._manual_game_exe).lower()
+        import psutil
+        for p in psutil.process_iter(['name', 'exe', 'cmdline']):
+            try:
+                name = p.info.get('name')
+                exe = p.info.get('exe')
+                if (name and name.lower() == target_name) or \
+                   (exe and os.path.basename(exe).lower() == target_name):
+                    return {"pid": p.pid, "name": name, "title": ""}
+            except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess):
+                continue
+            except Exception:
+                continue
+        return None
 
     def run_diagnostics(self) -> Dict[str, Any]:
         """Run a comprehensive health check across every Sentinel subsystem.
@@ -520,7 +546,11 @@ class AIBoostService:
             try:
                 from ai_perf_booster.ai_engine import decide_actions
                 # 1. Check for active foreground game
-                game_info = get_foreground_game_process()
+                if self._manual_game_exe:
+                    game_info = self._get_manual_game_process()
+                else:
+                    game_info = get_foreground_game_process()
+                    
                 if game_info:
                     game_pid = game_info["pid"]
                     game_name = game_info["name"]
@@ -601,6 +631,10 @@ class AIBoostService:
                             f"🎮 Stabilizing: {self._active_game_name}{fps_part} · "
                             f"RAM {row.get('ram_usage', 0):.0f}% · 1ms Timer"
                         )
+                    elif self._manual_game_exe:
+                        import os
+                        exe_name = os.path.basename(self._manual_game_exe)
+                        status_msg = f"Waiting for [{exe_name}] to launch..."
                     else:
                         status_msg = (
                             f"Sentinel active · 1ms Timer · "

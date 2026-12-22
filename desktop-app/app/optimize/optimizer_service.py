@@ -10,6 +10,7 @@ from sentinel.game_detection_config import (
     SYSTEM_PROCESSES as _SYSTEM_PROCESSES_FROZEN,
     NON_GAME_BLACKLIST,
     BLOATWARE_PROCESSES as _BLOATWARE_FROZEN,
+    CAUTION_PROCESSES,
 )
 
 # Mutable sets for backward compatibility with any code that mutates these
@@ -19,6 +20,17 @@ BLOATWARE_PROCESSES = set(_BLOATWARE_FROZEN)
 def get_current_available_ram_mb() -> float:
     """Returns the current available RAM in MB."""
     return psutil.virtual_memory().available / (1024 * 1024)
+
+def classify_process(name_lower: str, memory_mb: float) -> str:
+    if name_lower in SYSTEM_PROCESSES:
+        return "protected"
+    if name_lower in CAUTION_PROCESSES:
+        return "caution"
+    if name_lower in BLOATWARE_PROCESSES:
+        return "bloat"
+    if memory_mb > 300:
+        return "heavy"
+    return "normal"
 
 def get_top_memory_consumers(n: int = 15) -> list:
     """
@@ -50,37 +62,59 @@ def get_top_memory_consumers(n: int = 15) -> list:
     EXCLUDED_NAMES = set(SYSTEM_PROCESSES)
     EXCLUDED_NAMES.update({"python.exe", "pythonw.exe", "fps_optimizer.exe"})
 
-    processes = []
+    grouped_processes = {}
     
-    for proc in psutil.process_iter(['pid', 'name', 'memory_info']):
-        try:
-            pid = proc.info['pid']
-            name = proc.info['name']
+    for proc in psutil.process_iter(['pid', 'name', 'exe', 'memory_info', 'create_time'], ad_value=None):
+        info = proc.info
+        if info['memory_info'] is None or info['name'] is None or info['create_time'] is None:
+            continue
             
-            if not name:
-                continue
-                
-            name_lower = name.lower()
+        pid = info['pid']
+        name = info['name']
+        name_lower = name.lower()
+        exe = info.get('exe', "") or ""
+        
+        # Skip self, child processes, python runtimes, and critical system processes
+        if pid in protected_pids or pid <= 4 or name_lower in EXCLUDED_NAMES:
+            continue
             
-            # Skip self, child processes, python runtimes, and critical system processes
-            if pid in protected_pids or pid <= 4 or name_lower in EXCLUDED_NAMES:
-                continue
-                
-            mem_info = proc.info.get('memory_info')
-            if not mem_info:
-                continue
-
-            rss_mb = mem_info.rss / (1024 * 1024)
-            processes.append({
-                "pid": pid,
+        rss_mb = info['memory_info'].rss / (1024 * 1024)
+        classification = classify_process(name_lower, rss_mb)
+        
+        if classification == "protected":
+            continue
+            
+        if name_lower in {"svchost.exe", "dllhost.exe", "runtimebroker.exe", "wmiprvse.exe"}:
+            group_key = f"{name_lower}_{pid}"
+        else:
+            group_key = name_lower
+            
+        if group_key not in grouped_processes:
+            grouped_processes[group_key] = {
                 "name": name,
-                "memory_mb": rss_mb
-            })
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, Exception):
-            pass
+                "pids": [],
+                "create_times": {},
+                "memory_mb": 0.0,
+                "classification": classification,
+                "exe": exe
+            }
             
-    # Sort descending by memory usage
-    processes.sort(key=lambda x: x["memory_mb"], reverse=True)
+        group = grouped_processes[group_key]
+        group["pids"].append(pid)
+        group["create_times"][pid] = info['create_time']
+        group["memory_mb"] += rss_mb
+        # If classification needs an upgrade (e.g. grouped memory > 300)
+        if group["classification"] == "normal" and group["memory_mb"] > 300:
+            group["classification"] = "heavy"
+            
+        if not group["exe"] and exe:
+            group["exe"] = exe
+            
+    processes = list(grouped_processes.values())
+            
+    # Sort order: bloat > heavy > caution > normal, then by memory descending
+    tier_order = {"bloat": 0, "heavy": 1, "caution": 2, "normal": 3}
+    processes.sort(key=lambda x: (tier_order.get(x["classification"], 3), -x["memory_mb"]))
     return processes[:n]
 
 def terminate_processes(pids: list) -> dict:

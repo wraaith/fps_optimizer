@@ -27,7 +27,16 @@ SYSTEM_PROCESSES = frozenset({
     "beservice.exe", "battleye.exe",
 })
 
-# ── Non-Game Applications ─────────────────────────────────────────────
+# ── Caution Processes ──────────────────────────────────────────────────
+# Processes that are technically killable but commonly tied to Windows functionality.
+CAUTION_PROCESSES = {
+    "wuauclt.exe": "Windows Update client — updates may fail to install",
+    "msmpeng.exe": "Windows Defender — disables real-time antivirus scanning",
+    "nvcontainer.exe": "NVIDIA driver service — may affect GPU driver stability",
+    "wlanext.exe": "Wireless networking extension — may drop Wi-Fi connectivity",
+}
+
+# ── Bloatware / Background Apps ─────────────────────────────────────────────
 # Browsers, IDEs, launchers, chat apps, media players, updaters, shell UIs,
 # and this application's own process. These pass Tier 1 exclusion immediately.
 NON_GAME_BLACKLIST = frozenset({

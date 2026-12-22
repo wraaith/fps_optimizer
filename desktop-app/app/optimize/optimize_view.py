@@ -289,9 +289,39 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
         )
         self.ai_status_badge.pack(padx=10, pady=4, anchor="w")
 
-        # Row 3: Action button + Diagnostics button paired side-by-side
+        # Row 3: Mode selection (Auto / Manual)
+        self.ai_mode_frame = ctk.CTkFrame(self.ai_card, fg_color="transparent")
+        self.ai_mode_frame.grid(row=3, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self.ai_mode_frame.grid_columnconfigure(0, weight=1)
+        self.ai_mode_frame.grid_columnconfigure(1, weight=0)
+
+        self.ai_mode_switch = ctk.CTkSwitch(
+            self.ai_mode_frame,
+            text="Auto Detect Game",
+            font=get_font(11, "bold"),
+            text_color=theme["text_secondary"],
+            command=self._on_ai_mode_toggle
+        )
+        self.ai_mode_switch.grid(row=0, column=0, sticky="w")
+        self.ai_mode_switch.select()
+
+        self.ai_manual_btn = ctk.CTkButton(
+            self.ai_mode_frame,
+            text="Select .exe",
+            font=get_font(10, "bold"),
+            width=80,
+            height=24,
+            command=self._open_manual_exe_dialog,
+            state="disabled",
+            fg_color=theme["bg_card_inner"],
+            hover_color="#1e293b" if is_cyber else "#222222",
+            text_color=theme["text_secondary"]
+        )
+        self.ai_manual_btn.grid(row=0, column=1, sticky="e")
+
+        # Row 4: Action button + Diagnostics button paired side-by-side
         self.ai_btn_frame = ctk.CTkFrame(self.ai_card, fg_color="transparent")
-        self.ai_btn_frame.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.ai_btn_frame.grid(row=4, column=0, padx=14, pady=(0, 12), sticky="ew")
         self.ai_btn_frame.grid_columnconfigure(0, weight=1)
         self.ai_btn_frame.grid_columnconfigure(1, weight=0)
 
@@ -675,6 +705,14 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
         self.ai_status_badge.configure(
             font=get_font(11, "bold"),
             text_color=theme["accent_green"] if self.ai_service.is_running else theme["text_secondary"]
+        )
+        self.ai_mode_switch.configure(
+            text_color=theme["text_secondary"]
+        )
+        self.ai_manual_btn.configure(
+            fg_color=theme["bg_card_inner"],
+            hover_color="#1e293b" if is_cyber else "#222222",
+            text_color=theme["text_secondary"]
         )
         if not self.ai_service.is_running:
             self.ai_action_btn.configure(
@@ -1097,6 +1135,44 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
             )
             sentinel_svc.start()
 
+    def _on_ai_mode_toggle(self):
+        if self.ai_mode_switch.get() == 1:
+            self.ai_service.clear_manual_game()
+            self.ai_manual_btn.configure(state="disabled", text="Select .exe")
+        else:
+            self.ai_manual_btn.configure(state="normal")
+            if not self.ai_service.get_status().get("manual_game_exe"):
+                self._open_manual_exe_dialog()
+
+    def _open_manual_exe_dialog(self):
+        import os
+        try:
+            self.winfo_toplevel().attributes("-topmost", True)
+        except Exception:
+            pass
+            
+        file_path = ctk.filedialog.askopenfilename(
+            title="Select Game Executable",
+            filetypes=[("Executable Files", "*.exe"), ("All files", "*.*")]
+        )
+        
+        try:
+            self.winfo_toplevel().attributes("-topmost", False)
+        except Exception:
+            pass
+            
+        if not self.winfo_exists():
+            return
+            
+        if file_path and os.path.isfile(file_path) and file_path.lower().endswith(".exe"):
+            self.ai_service.set_manual_game(file_path)
+            exe_name = os.path.basename(file_path)
+            self.ai_manual_btn.configure(text=f"[{exe_name}]")
+        else:
+            if not self.ai_service.get_status().get("manual_game_exe"):
+                self.ai_mode_switch.select()
+                self._on_ai_mode_toggle()
+
     # ── In-Window Sentinel Diagnostics View ────────────────────
 
     def _init_diagnostics_frame(self, theme: dict, is_cyber: bool):
@@ -1471,19 +1547,7 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
         self.pk_btn_box = ctk.CTkFrame(self.pk_top_bar, fg_color="transparent")
         self.pk_btn_box.grid(row=0, column=2, rowspan=2, sticky="e")
 
-        self.pk_select_all_btn = ctk.CTkButton(
-            self.pk_btn_box,
-            text="Select All",
-            font=get_font(12, "bold"),
-            fg_color="#1e293b" if is_cyber else "#333333",
-            hover_color="#334155" if is_cyber else "#444444",
-            text_color="#ffffff",
-            width=95,
-            height=32,
-            corner_radius=16 if is_cyber else 6,
-            command=self._pk_toggle_select_all
-        )
-        self.pk_select_all_btn.pack(side="left", padx=(0, 8))
+        # Select All button removed per user request for manual-only selection
 
         self.pk_rescan_btn = ctk.CTkButton(
             self.pk_btn_box,
@@ -1592,41 +1656,33 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
         self.show_process_killer()
 
     def _pk_toggle_select_all(self):
-        if not self._pk_cbs:
-            return
-        all_checked = all(cb.get() for cb, _, _, _ in self._pk_cbs)
-        for cb, _, _, _ in self._pk_cbs:
-            if all_checked:
-                cb.deselect()
-            else:
-                cb.select()
-        self.pk_select_all_btn.configure(text="Select All" if all_checked else "Deselect All")
-        self._pk_update_selection_summary()
+        # Legacy method removed
+        pass
 
     def _pk_update_selection_summary(self):
-        selected = [(cb, pid, name, mem) for cb, pid, name, mem in self._pk_cbs if cb.get()]
-        count = len(selected)
-        tot_mb = sum(mem for _, _, _, mem in selected)
+        selected = [(cb, pids, name, mem, cts) for cb, pids, name, mem, cts in self._pk_cbs if cb.get()]
+        app_count = len(selected)
+        proc_count = sum(len(pids) for _, pids, _, _, _ in selected)
+        tot_mb = sum(mem for _, _, _, mem, _ in selected)
         is_cyber = is_cyber_mode()
 
-        if count == 0:
-            self.pk_summary_lbl.configure(text="0 processes selected · 0 MB reclaimable")
+        if app_count == 0:
+            self.pk_summary_lbl.configure(text="0 apps selected · 0 MB reclaimable")
             self.pk_term_btn.configure(
                 state="disabled",
                 fg_color="#334155" if is_cyber else "#333333",
-                text="SELECT PROCESSES" if is_cyber else "Select Processes"
+                text="SELECT APPS" if is_cyber else "Select Apps"
             )
         else:
-            self.pk_summary_lbl.configure(text=f"{count} process(es) selected · ~{tot_mb:,.0f} MB reclaimable")
+            self.pk_summary_lbl.configure(text=f"{app_count} app(s) selected ({proc_count} procs) · ~{tot_mb:,.0f} MB reclaimable")
             self.pk_term_btn.configure(
                 state="normal",
                 fg_color="#e11d48" if is_cyber else "#cc3333",
-                text=f"🎯 PURGE {count} PROCESS(ES)" if is_cyber else f"Terminate {count} Process(es)"
+                text=f"🎯 PURGE {proc_count} PROCESS(ES)" if is_cyber else f"Terminate {proc_count} Process(es)"
             )
 
     def _pk_load_procs(self, sync: bool = False):
         self.pk_rescan_btn.configure(state="disabled")
-        self.pk_select_all_btn.configure(state="disabled")
         for w in self.pk_scroll.winfo_children():
             w.destroy()
         self._pk_cbs.clear()
@@ -1658,6 +1714,16 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
             except Exception:
                 pass
             procs = get_top_memory_consumers(30)
+            from utils.icon_extractor import get_cached_icon
+            from utils.service_extractor import refresh_all_service_mappings
+            
+            # Batch parse svchost services once for all PIDs
+            refresh_all_service_mappings()
+            
+            for p in procs:
+                if p.get("exe"):
+                    get_cached_icon(p["exe"])
+                    
             try:
                 self.schedule_ui_callback(0, self._pk_render_procs, procs)
             except Exception:
@@ -1678,14 +1744,19 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
                 font=get_font(12, "normal")
             ).grid(row=0, column=0, pady=30)
             self.pk_rescan_btn.configure(state="normal")
-            self.pk_select_all_btn.configure(state="normal", text="Select All")
             self._pk_update_selection_summary()
             return
 
         theme = get_theme()
         is_cyber = is_cyber_mode()
 
+        import psutil
+        from utils.icon_extractor import get_cached_icon
+        
+        row_idx = 0
         for i, p in enumerate(procs):
+            # No process-level PID check here, since groups aggregate multiple PIDs.
+            
             row_frame = ctk.CTkFrame(
                 self.pk_scroll,
                 fg_color=theme.get("bg_card_inner", "#0f172a") if is_cyber else "#1f1f1f",
@@ -1693,20 +1764,70 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
                 border_width=1 if is_cyber else 0,
                 border_color="#1a2b5e" if is_cyber else "#262626"
             )
-            row_frame.grid(row=i, column=0, padx=10, pady=4, sticky="ew")
+            row_frame.grid(row=row_idx, column=0, padx=10, pady=4, sticky="ew")
+            row_idx += 1
             row_frame.grid_columnconfigure(0, weight=1)
             row_frame.grid_columnconfigure(1, weight=0)
 
+            title_frame = ctk.CTkFrame(row_frame, fg_color="transparent")
+            title_frame.grid(row=0, column=0, sticky="w")
+            
+            pil_icon = get_cached_icon(p.get("exe"))
+            if pil_icon:
+                icon = ctk.CTkImage(pil_icon, size=(32, 32))
+                icon_lbl = ctk.CTkLabel(title_frame, text="", image=icon)
+                icon_lbl.pack(side="left", padx=(12, 8), pady=8)
+            else:
+                ctk.CTkFrame(title_frame, width=32, height=32, fg_color="transparent").pack(side="left", padx=(12, 8), pady=8)
+
+            p_count = len(p["pids"])
+            p_text = f"{p['name']} ({p_count} instances)" if p_count > 1 else p['name']
+
             cb = ctk.CTkCheckBox(
-                row_frame,
-                text=f"{p['name']}  [PID: {p['pid']}]",
+                title_frame,
+                text=p_text,
                 font=get_font(13, "normal"),
                 fg_color="#f43f5e" if is_cyber else "#1f6aa5",
                 hover_color="#ff4d6d" if is_cyber else "#2980b9",
                 checkmark_color="#ffffff",
                 command=self._pk_update_selection_summary
             )
-            cb.grid(row=0, column=0, padx=12, pady=8, sticky="w")
+            cb.pack(side="left", padx=(0, 4), pady=8)
+            
+            badge_frame = ctk.CTkFrame(row_frame, fg_color="transparent")
+            badge_frame.grid(row=0, column=1, sticky="w")
+            
+            if p.get("classification") == "bloat":
+                ctk.CTkLabel(
+                    badge_frame,
+                    text="[BLOAT]",
+                    font=get_font(11, "bold"),
+                    text_color=theme.get("accent_crimson", "#e11d48")
+                ).pack(side="left", padx=4)
+            elif p.get("classification") == "heavy":
+                ctk.CTkLabel(
+                    badge_frame,
+                    text="[HEAVY]",
+                    font=get_font(11, "bold"),
+                    text_color=theme.get("accent_amber", "#ca8a04")
+                ).pack(side="left", padx=4)
+                
+            if p.get("classification") == "caution":
+                from sentinel.game_detection_config import CAUTION_PROCESSES
+                from utils.service_extractor import get_hosted_services
+                name_lower = p['name'].lower()
+                warning_text = CAUTION_PROCESSES.get(name_lower, "May affect Windows functionality")
+                if name_lower == "svchost.exe" and p["pids"]:
+                    services = get_hosted_services(p["pids"][0])
+                    if services:
+                        warning_text = f"Hosts: {', '.join(services[:3])}{'...' if len(services) > 3 else ''}"
+                
+                ctk.CTkLabel(
+                    row_frame, 
+                    text=f"⚠ {warning_text}", 
+                    text_color="#e0a030", 
+                    font=get_font(11, "normal")
+                ).grid(row=1, column=0, columnspan=3, sticky="w", padx=(50, 10), pady=(0, 8))
 
             mem_badge = ctk.CTkLabel(
                 row_frame,
@@ -1718,27 +1839,37 @@ class OptimizeView(SafeViewMixin, ctk.CTkFrame):
                 padx=8,
                 pady=2
             )
-            mem_badge.grid(row=0, column=1, padx=12, pady=8, sticky="e")
+            mem_badge.grid(row=0, column=2, padx=12, pady=8, sticky="e")
 
-            self._pk_cbs.append((cb, p['pid'], p['name'], p['memory_mb']))
+            self._pk_cbs.append((cb, p['pids'], p['name'], p['memory_mb'], p['create_times']))
 
         self.pk_rescan_btn.configure(state="normal")
-        self.pk_select_all_btn.configure(state="normal", text="Select All")
         self._pk_update_selection_summary()
 
     def _pk_do_terminate(self):
-        selected = [(cb, pid, name, mem) for cb, pid, name, mem in self._pk_cbs if cb.get()]
+        selected = [(cb, pids, name, mem, cts) for cb, pids, name, mem, cts in self._pk_cbs if cb.get()]
         if not selected:
-            self.pk_status_lbl.configure(text="No processes selected.", text_color="#ff4d4f")
+            self.pk_status_lbl.configure(text="No apps selected.", text_color="#ff4d4f")
             return
 
         is_cyber = is_cyber_mode()
         self.pk_term_btn.configure(state="disabled", text="⚡ TERMINATING..." if is_cyber else "Terminating...")
-        pids = [pid for _, pid, _, _ in selected]
+        
+        pids_to_kill = []
+        import psutil
+        for _, pids, _, _, cts in selected:
+            for pid in pids:
+                try:
+                    proc = psutil.Process(pid)
+                    if proc.create_time() == cts.get(pid):
+                        pids_to_kill.append(pid)
+                except Exception:
+                    continue
+                    
         ram_before = get_current_available_ram_mb()
 
         def _kill():
-            results = terminate_processes(pids)
+            results = terminate_processes(pids_to_kill)
             time.sleep(1.0)
             try:
                 if self.winfo_exists():
